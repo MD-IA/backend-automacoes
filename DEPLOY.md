@@ -9,10 +9,6 @@ e apertar Enter. Se algo der erro, copie a mensagem e me mande.
 2. **Um subdomínio** só para este serviço, por exemplo `sync.seudominio.com.br`. Ele serve para ter HTTPS
    (o Painel manda tokens no corpo da chamada, então HTTP puro não é seguro).
 3. **O IP da VPS** (aparece no painel da Hostinger).
-4. **Um token do GitHub** para baixar o código (o repositório é privado):
-   GitHub → *Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token*.
-   Em *Repository access* escolha só `sincronizacao-de-contatos-crm` e em *Permissions → Contents* marque **Read-only**.
-   Copie o token (começa com `github_pat_`); ele só aparece uma vez.
 
 > **O n8n roda nesta mesma VPS?** Se sim, ele já usa as portas 80/443 e o script avisa e não sobe o HTTPS próprio.
 > Veja a seção [Já tenho um proxy](#já-tenho-um-proxy-n8n-na-mesma-vps) no fim.
@@ -43,8 +39,7 @@ apt-get update && apt-get install -y git
 git clone -b claude/kind-thompson-fanlc4 https://github.com/MD-IA/sincronizacao-de-contatos-crm.git
 ```
 
-Quando pedir **Username**, digite seu usuário do GitHub; em **Password**, cole o **token** (não a senha da conta;
-ao colar, nada aparece na tela — é normal). Se o código já foi para a branch `main`, remova o `-b claude/kind-thompson-fanlc4`.
+Se o código já foi para a branch `main`, remova o `-b claude/kind-thompson-fanlc4`.
 
 ```bash
 cd sincronizacao-de-contatos-crm
@@ -106,7 +101,7 @@ No lugar onde o Painel hoje chama o n8n (a função do Supabase que faz o `POST`
 
 | Prontuário | URL antiga (n8n) | URL nova |
 |---|---|---|
-| Feegow | `https://n8nwebhook.mdia.com.br/webhook/importacao-fgw` | `https://sync.seudominio.com.br/webhook/importacao-fgw` |
+| Feegow | `https://<seu-n8n>/webhook/importacao-fgw` | `https://sync.seudominio.com.br/webhook/importacao-fgw` |
 | Amplimed | `.../webhook/importacao-amplimed` | `https://sync.seudominio.com.br/webhook/importacao-amplimed` |
 | All4Clinic | `.../webhook/importacao-all4clinic` | `https://sync.seudominio.com.br/webhook/importacao-all4clinic` |
 
