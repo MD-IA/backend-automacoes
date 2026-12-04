@@ -35,3 +35,14 @@ test('minusDays e todayIn', () => {
   // 02:00 UTC ainda é "ontem" em São Paulo (UTC-3)
   assert.equal(todayIn('America/Sao_Paulo', new Date('2026-06-10T02:00:00Z')), '2026-06-09');
 });
+
+import { maskContact, maskDigits, maskName } from '../src/util/mask.js';
+
+test('máscaras para prévia', () => {
+  assert.equal(maskName('Joao Da Silva'), 'Joao D. S.');
+  assert.equal(maskName('Ana'), 'A***');
+  assert.equal(maskDigits('(67) 99695-3831', 4), '(**) *****-3831');
+  assert.equal(maskDigits('123.456.789-00', 2), '***.***.***-00');
+  const m = maskContact({ sourceId: '7', name: 'Ana Souza', phoneNumber: '11988887777', metadata: { CPF: '12345678900', patient_id: '7', data_nascimento: '01/12/1985' } });
+  assert.deepEqual(m, { sourceId: '7', name: 'Ana S.', phoneNumber: '*******7777', metadata: { CPF: '*********00', patient_id: '7', data_nascimento: '01/12/1985' } });
+});

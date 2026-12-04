@@ -15,6 +15,10 @@ export interface JobRequest {
   crmToken: string;
   contaId?: string;
   automationId?: string;
+  /** Teste: busca e envia só N contatos válidos (1–100). */
+  sample?: number;
+  /** Teste: não envia nada ao CRM. */
+  dryRun?: boolean;
 }
 
 export interface Job {
@@ -22,6 +26,8 @@ export interface Job {
   prontuario: ProntuarioId;
   contaId?: string;
   automationId?: string;
+  sample?: number;
+  dryRun?: boolean;
   status: 'running' | 'ok' | 'partial' | 'aborted' | 'failed';
   startedAt: string;
   finishedAt?: string;
@@ -60,6 +66,8 @@ export class JobRunner {
       prontuario: req.prontuario,
       contaId: req.contaId,
       automationId: req.automationId,
+      sample: req.sample,
+      dryRun: req.dryRun,
       status: 'running',
       startedAt: new Date().toISOString(),
     };
@@ -86,7 +94,7 @@ export class JobRunner {
   }
 
   private async execute(job: Job, req: JobRequest): Promise<void> {
-    const log = this.log.child({ job: job.id, prontuario: req.prontuario, conta: req.contaId, automacao: req.automationId });
+    const log = this.log.child({ job: job.id, prontuario: req.prontuario, conta: req.contaId, automacao: req.automationId, ...(req.sample ? { teste: true, amostra: req.sample, dryRun: !!req.dryRun } : {}) });
     try {
       const empresa = req.contaId ? await lookupCompanyName(req.contaId, config.supabaseUrl, config.supabaseServiceKey) : undefined;
       if (empresa) log.info('Iniciando sincronização', { empresa });
@@ -97,8 +105,10 @@ export class JobRunner {
         adapter: getAdapter(req.prontuario),
         token: req.apiToken,
         http,
-        crm: new InfiniteCrmClient({ baseUrl: config.crmBaseUrl, token: req.crmToken, http }),
+        crm: req.dryRun ? undefined : new InfiniteCrmClient({ baseUrl: config.crmBaseUrl, token: req.crmToken, http }),
         log,
+        sample: req.sample,
+        dryRun: req.dryRun,
         delayMs: this.delayMs,
         signal: this.abort.signal,
       });

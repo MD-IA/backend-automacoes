@@ -7,6 +7,21 @@ export interface CrmClientOptions {
   tagName?: string;
 }
 
+export function buildContactPayload(contact: Contact, options: CrmOptions, tagName = 'Paciente') {
+  return {
+    name: contact.name,
+    phoneNumber: contact.phoneNumber,
+    tagNames: [tagName],
+    metadata: contact.metadata,
+    options: {
+      upsert: true,
+      upsertFields: options.upsertFields,
+      upsertTagOperation: 'INSERTIFNOTEXISTS',
+      getIfExists: options.getIfExists,
+    },
+  };
+}
+
 /**
  * InfiniteCRM: POST /core/v1/contact com upsert.
  * A API identifica o contato pelo que estiver em `upsertFields`; a tag é inserida só se ainda não existir.
@@ -15,18 +30,7 @@ export class InfiniteCrmClient {
   constructor(private readonly o: CrmClientOptions) {}
 
   buildPayload(contact: Contact, options: CrmOptions) {
-    return {
-      name: contact.name,
-      phoneNumber: contact.phoneNumber,
-      tagNames: [this.o.tagName ?? 'Paciente'],
-      metadata: contact.metadata,
-      options: {
-        upsert: true,
-        upsertFields: options.upsertFields,
-        upsertTagOperation: 'INSERTIFNOTEXISTS',
-        getIfExists: options.getIfExists,
-      },
-    };
+    return buildContactPayload(contact, options, this.o.tagName);
   }
 
   async upsert(contact: Contact, options: CrmOptions, signal?: AbortSignal): Promise<void> {

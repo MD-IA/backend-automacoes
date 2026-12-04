@@ -5,6 +5,7 @@ import { JobConflictError, type JobRunner } from './jobs.js';
 import type { ProntuarioId } from './types.js';
 
 const MAX_BODY_BYTES = 1_000_000;
+const MAX_SAMPLE = 100;
 
 export interface AppOptions {
   runner: JobRunner;
@@ -59,12 +60,16 @@ async function handle(req: IncomingMessage, res: ServerResponse, runner: JobRunn
     if (fromPath && declared && declared !== fromPath) throw new HttpFail(400, 'prontuario_type não corresponde ao webhook chamado');
 
     const apiToken = requireString(body, 'api_token');
-    const crmToken = requireString(body, 'crm_api_token');
+    const dryRun = body.dry_run === true;
+    // No dry_run nada vai ao CRM, então o token do CRM não é exigido
+    const crmToken = dryRun ? (optionalString(body, 'crm_api_token') ?? '') : requireString(body, 'crm_api_token');
     const contaId = optionalString(body, 'conta_id');
     const automationId = optionalString(body, 'automation_id');
+    // Campos opcionais de teste (o Painel não manda): { "sample": 5, "dry_run": true }
+    const sample = optionalSample(body);
 
     try {
-      const job = runner.start({ prontuario, apiToken, crmToken, contaId, automationId });
+      const job = runner.start({ prontuario, apiToken, crmToken, contaId, automationId, sample, dryRun });
       return send(res, 202, { jobId: job.id, status: job.status, prontuario });
     } catch (e) {
       if (e instanceof JobConflictError) return send(res, 409, { error: e.message, jobId: e.jobId });
@@ -101,6 +106,13 @@ function requireString(body: Record<string, unknown>, key: string): string {
 function optionalString(body: Record<string, unknown>, key: string): string | undefined {
   const v = body[key];
   return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+}
+
+function optionalSample(body: Record<string, unknown>): number | undefined {
+  const v = body.sample;
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > MAX_SAMPLE) throw new HttpFail(400, `sample deve ser um inteiro entre 1 e ${MAX_SAMPLE}`);
+  return v;
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {

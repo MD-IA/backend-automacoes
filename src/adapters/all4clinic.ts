@@ -21,11 +21,12 @@ export function all4clinicAdapter(baseUrl: string): Adapter {
     crmOptions: { upsertFields: ['PhoneNumber', 'Name', 'Tags', 'Metadata'], getIfExists: false },
 
     async *fetchBatches(ctx: FetchContext): AsyncGenerator<RawBatch> {
+      const perPage = Math.min(ALL4CLINIC_PER_PAGE, ctx.pageSize ?? ALL4CLINIC_PER_PAGE);
       let previousFirstId: string | undefined;
       for (let page = 1; page <= MAX_PAGES; page++) {
         const res = await ctx.http.request({
           url: `${baseUrl}/v1/external/patients`,
-          query: { per_page: ALL4CLINIC_PER_PAGE, page },
+          query: { per_page: perPage, page },
           headers: { 'X-Api-Key': ctx.token },
           timeoutMs: 60_000,
           signal: ctx.signal,

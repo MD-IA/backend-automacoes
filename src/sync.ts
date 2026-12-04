@@ -1,5 +1,6 @@
+import { buildContactPayload, type InfiniteCrmClient } from './crm.js';
 import { HttpError } from './http.js';
-import type { InfiniteCrmClient } from './crm.js';
+import { maskContact } from './util/mask.js';
 import type { Adapter, Contact, HttpClient, Logger, SkipReason, SyncReport } from './types.js';
 
 export interface SyncOptions {
@@ -12,8 +13,13 @@ export interface SyncOptions {
   log: Logger;
   /** Busca e valida tudo, mas não envia nada ao CRM. */
   dryRun?: boolean;
-  /** Envia só os N primeiros (útil no primeiro teste real). */
-  maxContacts?: number;
+  /**
+   * Modo amostra: busca em páginas pequenas e PARA ao juntar N contatos válidos e únicos;
+   * só esses N são enviados (se não for dryRun). Gera a prévia mascarada no relatório.
+   */
+  sample?: number;
+  /** Mostra nome/telefone/CPF sem máscara na prévia (uso local/CLI; nunca pelo webhook). */
+  reveal?: boolean;
   /** Pausa entre contatos enviados ao CRM. */
   delayMs: number;
   signal?: AbortSignal;
@@ -21,6 +27,9 @@ export interface SyncOptions {
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const SAMPLE_MAX_BATCHES = 60; // no modo amostra não varre a clínica inteira atrás de N válidos
+const MAX_BATCH_ENTRIES = 200;
+const PREVIEW_SIZE = 5;
 
 /**
  * Pipeline: busca (paginação do adapter) -> normaliza -> descarta inválidos -> deduplica -> upsert no CRM.
@@ -30,6 +39,7 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
   const started = Date.now();
   const { adapter, log } = o;
   const sleep = o.sleep ?? defaultSleep;
+  const sample = o.sample && o.sample > 0 ? Math.floor(o.sample) : undefined;
 
   const report: SyncReport = {
     prontuario: adapter.id,
@@ -43,6 +53,10 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
     fetchFailures: [],
     errorSamples: [],
     aborted: false,
+    sample,
+    batches: [],
+    fieldsSeen: [],
+    warnings: [],
     status: 'ok',
     durationMs: 0,
   };
@@ -54,14 +68,19 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
     http: o.http,
     log,
     signal: o.signal,
+    pageSize: sample ? Math.max(sample, 10) : undefined,
     onPartialFailure: (label, err) => {
       report.fetchFailures.push(label);
       log.warn('Falha ao buscar parte dos pacientes; seguindo com as demais', { parte: label, erro: describeError(err) });
     },
   });
 
-  for await (const batch of batches) {
+  fetching: for await (const batch of batches) {
     log.info('Lote recebido', { prontuario: adapter.id, lote: batch.label, registros: batch.records.length });
+    if (report.batches.length < MAX_BATCH_ENTRIES) report.batches.push({ label: batch.label, records: batch.records.length });
+    const first = batch.records[0];
+    if (report.fieldsSeen.length === 0 && first && typeof first === 'object') report.fieldsSeen = Object.keys(first as object);
+
     for (const raw of batch.records) {
       report.fetched++;
       const result = adapter.normalize(raw);
@@ -75,6 +94,11 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
         continue;
       }
       unique.set(key, result.contact);
+      if (sample && unique.size >= sample) break fetching;
+    }
+    if (sample && report.batches.length >= SAMPLE_MAX_BATCHES) {
+      report.warnings.push(`Amostra incompleta: ${SAMPLE_MAX_BATCHES} lotes lidos sem juntar ${sample} contatos válidos.`);
+      break;
     }
   }
 
@@ -82,14 +106,26 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
   if (report.fetched === 0 && report.fetchFailures.length > 0) {
     throw new Error(`${adapter.label}: nenhuma busca teve sucesso (${report.fetchFailures.length} falhas). Verifique o token e a disponibilidade da API.`);
   }
+  if (report.fetched === 0) report.warnings.push('A API respondeu, mas não retornou nenhum paciente.');
+  if (report.fetched > 0 && unique.size === 0) {
+    report.warnings.push(
+      `${report.fetched} registros recebidos e nenhum válido (descartados: ${JSON.stringify(report.skipped)}). ` +
+        `O formato da resposta pode ter mudado. Campos do 1º registro: ${report.fieldsSeen.join(', ') || '(nenhum)'}.`,
+    );
+  }
 
   report.toSync = unique.size;
+  const list = [...unique.values()].slice(0, sample ?? Infinity);
+
+  if (sample) {
+    const shown = list.slice(0, PREVIEW_SIZE).map((c) => (o.reveal ? c : maskContact(c)));
+    report.preview = { contacts: shown, crmPayload: shown[0] ? buildContactPayload(shown[0], adapter.crmOptions) : null };
+  }
   log.info('Busca concluída', { fetched: report.fetched, toSync: report.toSync, duplicados: report.duplicates, descartados: report.skipped });
 
   // 2) Envio ao CRM
   if (!o.dryRun) {
     if (!o.crm) throw new Error('Cliente do CRM não informado');
-    const list = [...unique.values()].slice(0, o.maxContacts ?? Infinity);
     for (let i = 0; i < list.length; i++) {
       if (o.signal?.aborted) {
         report.aborted = true;
@@ -113,8 +149,10 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
   }
 
   report.durationMs = Date.now() - started;
-  report.status = report.aborted ? 'aborted' : report.fetchFailures.length > 0 || report.failed > 0 ? 'partial' : 'ok';
-  log.info('Sincronização finalizada', { ...report });
+  const suspicious = report.fetched > 0 && unique.size === 0;
+  report.status = report.aborted ? 'aborted' : report.fetchFailures.length > 0 || report.failed > 0 || suspicious ? 'partial' : 'ok';
+  const { preview: _omit, ...loggable } = report; // a prévia (mesmo mascarada) não vai para o log
+  log.info('Sincronização finalizada', loggable);
   return report;
 }
 

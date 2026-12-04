@@ -25,6 +25,8 @@ export interface RawBatch {
 
 export interface FetchContext {
   token: string;
+  /** Tamanho de página reduzido (modo amostra). Os adapters paginados usam min(padrão, pageSize). */
+  pageSize?: number;
   http: HttpClient;
   log: Logger;
   /** Falha numa parte independente da busca (ex.: uma janela de datas) que não impede as demais. */
@@ -69,6 +71,13 @@ export interface Logger {
   child(fields: Record<string, unknown>): Logger;
 }
 
+export interface PreviewContact {
+  sourceId: string;
+  name: string;
+  phoneNumber: string;
+  metadata: Record<string, string>;
+}
+
 export interface SyncReport {
   prontuario: ProntuarioId;
   dryRun: boolean;
@@ -85,6 +94,15 @@ export interface SyncReport {
   /** Amostra dos erros do CRM (só sourceId + status, sem dados pessoais). */
   errorSamples: string[];
   aborted: boolean;
+  /** Modo amostra: limite de contatos válidos (busca e envio param ao atingir). */
+  sample?: number;
+  /** Um item por lote buscado (página/janela) com a quantidade de registros — mostra se a paginação funcionou. */
+  batches: Array<{ label: string; records: number }>;
+  /** Nomes dos campos do 1º registro recebido (sem valores): ajuda a achar divergência de formato. */
+  fieldsSeen: string[];
+  warnings: string[];
+  /** Só no modo amostra: contatos (mascarados) e o payload exato que vai ao CRM. */
+  preview?: { contacts: PreviewContact[]; crmPayload: unknown };
   /** 'partial' = terminou, mas faltou buscar alguma parte ou houve falhas no CRM. */
   status: 'ok' | 'partial' | 'aborted';
   durationMs: number;

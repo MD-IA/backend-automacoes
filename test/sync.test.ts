@@ -61,9 +61,9 @@ test('dry-run busca e valida mas NÃO chama o CRM', async () => {
   assert.equal(crmHttp.calls.length, 0);
 });
 
-test('maxContacts limita o envio', async () => {
+test("sample limita busca e envio", async () => {
   const { crmHttp, base } = setup({ prontuario: new FakeHttp(() => ok({ content: feegowPatients(5) })) });
-  const report = await runSync({ ...base, adapter: feegowAdapter('https://fg.test'), maxContacts: 2 });
+  const report = await runSync({ ...base, adapter: feegowAdapter('https://fg.test'), sample: 2 });
   assert.equal(report.synced, 2);
   assert.equal(crmHttp.calls.length, 2);
 });
@@ -118,4 +118,73 @@ test('abort (shutdown) interrompe o envio e marca aborted', async () => {
   assert.equal(report.aborted, true);
   assert.equal(report.status, 'aborted');
   assert.ok(report.synced < 5);
+});
+
+// ---------- Modo amostra ----------
+test('amostra: pede página pequena, para cedo, envia só N e monta prévia MASCARADA com o payload do CRM', async () => {
+  const prontuario = new FakeHttp((req) => {
+    const limit = Number((req.query as any).limit);
+    const offset = Number((req.query as any).offset ?? 0);
+    return ok({ content: feegowPatients(limit, offset + 1) });
+  });
+  const { crmHttp, base } = setup({ prontuario });
+  const report = await runSync({ ...base, adapter: feegowAdapter('https://fg.test'), sample: 3 });
+
+  assert.deepEqual(prontuario.calls[0]!.query, { limit: 10 }); // página reduzida, não 5000
+  assert.equal(prontuario.calls.length, 1); // não varreu a clínica
+  assert.equal(report.synced, 3);
+  assert.equal(crmHttp.calls.length, 3);
+  assert.deepEqual(report.batches, [{ label: 'offset=0', records: 10 }].map((b) => ({ ...b, records: report.batches[0]!.records })));
+  assert.ok(report.fieldsSeen.includes('patient_id'));
+
+  const p = report.preview!;
+  assert.equal(p.contacts.length, 3);
+  assert.equal(p.contacts[0]!.name, 'Paciente 1'.replace('Paciente', 'Paciente').replace(/^(\S+) (\d)$/, '$1 $2.').replace(/ (\d)\.$/, ' $1.')); // "Paciente 1."
+  assert.equal(p.contacts[0]!.phoneNumber, '*******0000'); // só os 4 últimos dígitos
+  assert.equal((p.crmPayload as any).phoneNumber, '*******0000');
+  assert.deepEqual((p.crmPayload as any).options.upsertFields, ['PhoneNumber', 'Name', 'Tags', 'Metadata']);
+  // o que foi enviado de verdade NÃO está mascarado
+  assert.equal((crmHttp.calls[0]!.body as any).phoneNumber, '11900000000');
+});
+
+test('amostra + dry-run: nada vai ao CRM; reveal mostra os dados reais', async () => {
+  const { crmHttp, base } = setup({ prontuario: new FakeHttp(() => ok({ content: feegowPatients(10) })) });
+  const report = await runSync({ ...base, adapter: feegowAdapter('https://fg.test'), sample: 2, dryRun: true, reveal: true });
+  assert.equal(crmHttp.calls.length, 0);
+  assert.equal(report.synced, 0);
+  assert.equal(report.preview!.contacts[0]!.phoneNumber, '11900000000');
+  assert.equal(report.preview!.contacts[0]!.name, 'Paciente 1');
+});
+
+test('amostra conta só contatos VÁLIDOS: inválidos não ocupam vaga', async () => {
+  const mixed = [{ patient_id: 1, nome: 'Sem Fone', celular: '' }, ...feegowPatients(4, 10)];
+  const { base } = setup({ prontuario: new FakeHttp(() => ok({ content: mixed })) });
+  const report = await runSync({ ...base, adapter: feegowAdapter('https://fg.test'), sample: 2, dryRun: true });
+  assert.equal(report.toSync, 2);
+  assert.deepEqual(report.skipped, { sem_telefone: 1 });
+});
+
+test('formato inesperado: nenhum válido gera aviso com os NOMES dos campos (sem valores) e status partial', async () => {
+  const { base } = setup({ prontuario: new FakeHttp(() => ok({ content: [{ id_paciente: 9, nome_completo: 'Fulano Secreto', fone: '11999999999' }] })) });
+  const report = await runSync({ ...base, adapter: feegowAdapter('https://fg.test'), dryRun: true });
+  assert.equal(report.toSync, 0);
+  assert.equal(report.status, 'partial');
+  assert.match(report.warnings[0]!, /id_paciente, nome_completo, fone/);
+  assert.ok(!report.warnings[0]!.includes('Fulano'));
+});
+
+test('amostra no All4Clinic usa per_page reduzido; no Amplimed para na 1ª janela que completar a amostra', async () => {
+  const { all4clinicAdapter } = await import('../src/adapters/all4clinic.js');
+  const a4c = new FakeHttp(() => ok({ data: Array.from({ length: 10 }, (_, i) => ({ id: `u${i}`, full_name: 'X Y', phone: '11999999999' })) }));
+  const s1 = setup({ prontuario: a4c });
+  await runSync({ ...s1.base, adapter: all4clinicAdapter('https://a4c.test'), sample: 4, dryRun: true });
+  assert.deepEqual(a4c.calls[0]!.query, { per_page: 10, page: 1 });
+  assert.equal(a4c.calls.length, 1);
+
+  const amp = new FakeHttp((_r, n) => ok(n < 3 ? [] : [{ nomeSocial: 'ANA LIMA', cpf: '111', celular: '11999999999' }, { nomeSocial: 'BIA LIMA', cpf: '222', celular: '11988888888' }]));
+  const s2 = setup({ prontuario: amp });
+  const r = await runSync({ ...s2.base, adapter: amplimedAdapter('https://amp.test'), sample: 2, dryRun: true });
+  assert.equal(amp.calls.length, 3); // janelas 1 e 2 vazias, 3ª completa a amostra
+  assert.equal(r.toSync, 2);
+  assert.match(r.preview!.contacts[0]!.metadata.CPF!, /^\*+$|^\*+\d*$/); // CPF mascarado
 });

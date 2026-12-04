@@ -1,16 +1,16 @@
 import type { Logger } from './types.js';
 
 /** Log em JSON por linha. Regra do projeto: nunca logar nome, telefone, CPF ou tokens. */
-export function createLogger(base: Record<string, unknown> = {}): Logger {
+export function createLogger(base: Record<string, unknown> = {}, toStderr = false): Logger {
   const emit = (level: string, msg: string, extra?: Record<string, unknown>) => {
     const line = JSON.stringify({ t: new Date().toISOString(), level, msg, ...base, ...extra });
-    (level === 'error' ? console.error : console.log)(line);
+    (toStderr || level === 'error' ? console.error : console.log)(line);
   };
   return {
     info: (m, e) => emit('info', m, e),
     warn: (m, e) => emit('warn', m, e),
     error: (m, e) => emit('error', m, e),
-    child: (fields) => createLogger({ ...base, ...fields }),
+    child: (fields) => createLogger({ ...base, ...fields }, toStderr),
   };
 }
 

@@ -67,3 +67,33 @@ test('aceita (202), bloqueia duplicata (409), faz trim do token e guarda o resul
   // terminou: pode rodar de novo
   assert.equal((await post('/sync', valid)).status, 202);
 });
+
+test('modo teste via webhook: sample + dry_run não exige token do CRM, não envia nada e devolve prévia mascarada', async () => {
+  const body = { conta_id: 'teste-1', api_token: 'TOKEN-FG', prontuario_type: 'feegow', sample: 1, dry_run: true };
+  const r = await post('/sync', body);
+  assert.equal(r.status, 202);
+  const { jobId } = (await r.json()) as { jobId: string };
+  let job: any;
+  for (let i = 0; i < 50; i++) {
+    job = await (await fetch(`${base}/jobs/${jobId}`, { headers: { 'x-webhook-secret': 's3cret' } })).json();
+    if (job.status !== 'running') break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(job.status, 'ok');
+  assert.equal(job.report.sample, 1);
+  assert.equal(job.report.synced, 0);
+  assert.equal(job.report.preview.contacts.length, 1);
+  assert.match(job.report.preview.contacts[0].phoneNumber, /^\*+0000$/);
+  // O job deixado em segundo plano pelo teste anterior usa o token 'crm'; este job não tem token de CRM algum
+  const crmCalls = http.calls.filter((c) => c.url.includes('/core/v1/contact'));
+  assert.ok(crmCalls.every((c) => c.headers?.authorization !== ''), 'este job não pode ter chamado o CRM');
+});
+
+test('modo teste: valida sample e exige token do CRM quando NÃO é dry_run', async () => {
+  const base1 = { conta_id: 'teste-2', api_token: 'T', crm_api_token: 'c', prontuario_type: 'feegow' };
+  assert.equal((await post('/sync', { ...base1, sample: 0 })).status, 400);
+  assert.equal((await post('/sync', { ...base1, sample: 101 })).status, 400);
+  assert.equal((await post('/sync', { ...base1, sample: 'cinco' })).status, 400);
+  assert.equal((await post('/sync', { ...base1, sample: 2.5 })).status, 400);
+  assert.equal((await post('/sync', { conta_id: 'teste-3', api_token: 'T', prontuario_type: 'feegow', sample: 2 })).status, 400); // sem dry_run => exige crm_api_token
+});

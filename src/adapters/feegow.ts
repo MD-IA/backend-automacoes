@@ -21,12 +21,13 @@ export function feegowAdapter(baseUrl: string): Adapter {
     crmOptions: { upsertFields: ['PhoneNumber', 'Name', 'Tags', 'Metadata'], getIfExists: false },
 
     async *fetchBatches(ctx: FetchContext): AsyncGenerator<RawBatch> {
+      const limit = Math.min(FEEGOW_PAGE_SIZE, ctx.pageSize ?? FEEGOW_PAGE_SIZE);
       let previousFirstId: string | undefined;
       for (let page = 0; page < MAX_PAGES; page++) {
-        const offset = page * FEEGOW_PAGE_SIZE;
+        const offset = page * limit;
         const res = await ctx.http.request({
           url: `${baseUrl}/v1/api/patient/list`,
-          query: offset === 0 ? { limit: FEEGOW_PAGE_SIZE } : { limit: FEEGOW_PAGE_SIZE, offset },
+          query: offset === 0 ? { limit } : { limit, offset },
           headers: { 'X-Access-Token': ctx.token },
           timeoutMs: 180_000, // páginas de 5000 pacientes são pesadas
           signal: ctx.signal,
@@ -45,7 +46,7 @@ export function feegowAdapter(baseUrl: string): Adapter {
         previousFirstId = firstId;
 
         yield { label: `offset=${offset}`, records };
-        if (records.length < FEEGOW_PAGE_SIZE) return;
+        if (records.length < limit) return;
       }
       ctx.log.warn('Feegow: limite de páginas atingido; pode haver pacientes não importados', { maxPages: MAX_PAGES });
     },

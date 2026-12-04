@@ -60,7 +60,7 @@ Mantido igual: pausa de 2 s entre contatos, tudo é buscado **antes** de enviar,
 npm install
 cp .env.example .env   # ajuste; o servidor lê variáveis de ambiente (use `node --env-file=.env` ou o seu orquestrador)
 npm run dev            # servidor de webhook
-npm test               # 38 testes, sem rede
+npm test               # 46 testes, sem rede
 ```
 
 **Compatível com o Painel**: o corpo é o mesmo que ele já manda ao n8n. É só trocar a URL.
@@ -75,14 +75,40 @@ curl -H 'x-webhook-secret: <WEBHOOK_SECRET>' http://localhost:3000/jobs/<jobId> 
 
 Aliases: `/webhook/importacao-fgw`, `/webhook/importacao-amplimed`, `/webhook/importacao-all4clinic`, ou `POST /sync` com `prontuario_type`.
 
-### Testar uma clínica antes de ligar de verdade
+### Testar sem sincronizar a clínica inteira
+
+O **modo amostra** (`--sample=N`) busca em páginas pequenas e **para ao juntar N contatos válidos** — não varre a clínica.
+Mostra o que o prontuário devolveu, o que foi descartado e **o payload exato** que iria ao CRM (nome, telefone e CPF mascarados).
 
 ```bash
-API_TOKEN=... npm run sync -- --prontuario=feegow --dry-run            # busca e valida, não toca no CRM
-API_TOKEN=... CRM_API_TOKEN=... npm run sync -- --prontuario=feegow --max-contacts=5   # envia só 5
+# 1) Só leitura: busca ~5 pacientes, mostra a prévia e NÃO toca no CRM  (comece por aqui)
+API_TOKEN=<token do prontuário> npm run sync -- --prontuario=feegow --sample=5 --dry-run
+
+# 2) Envio real de 5 contatos: confira no CRM se apareceram com a tag "Paciente" e os campos certos
+API_TOKEN=... CRM_API_TOKEN=... npm run sync -- --prontuario=feegow --sample=5
+
+# 3) Varredura completa SEM enviar: valida paginação e contagens (Amplimed: as 51 janelas)
+API_TOKEN=... npm run sync -- --prontuario=amplimed --dry-run
 ```
 
-O relatório mostra `fetched`, `skipped` (por motivo), `duplicates`, `toSync`, `synced`, `failed`, `fetchFailures`.
+`--reveal` mostra os dados sem máscara (só no seu terminal) · `--json` imprime o relatório completo · logs vão para o stderr.
+Os tokens vão por variável de ambiente, nunca por argumento.
+
+**Como ler o resultado**
+- `Lotes buscados`: uma linha por página/janela com a quantidade de registros — é aqui que se vê se a paginação anda
+  (Feegow `offset=…`, All4Clinic `page=…`, Amplimed `data..data`).
+- `Campos do 1º registro`: nomes dos campos que a API devolveu. Se `nome`/`celular` etc. não estiverem lá, o formato mudou.
+- `Registros lidos / válidos / duplicados / descartados`: descartados vêm por motivo (`sem_telefone`, `sem_nome`, `sem_id`).
+- `⚠`: avisos, por exemplo *"N registros recebidos e nenhum válido"* (com os campos recebidos) — o status vira `PARTIAL`.
+- Código de saída `0` = OK; `1` = parcial/abortado.
+
+**Pelo webhook (na VPS, igual ao Painel)** — campos opcionais que o Painel não envia: `sample` (1–100) e `dry_run`.
+Com `dry_run` o `crm_api_token` nem é exigido. A prévia vem **sempre mascarada** em `GET /jobs/<jobId>` → `report.preview`.
+
+```bash
+curl -X POST https://<seu-dominio>/sync -H 'x-webhook-secret: <segredo>' -H 'content-type: application/json' \
+  -d '{"prontuario_type":"feegow","api_token":"...","sample":5,"dry_run":true}'
+```
 
 ## Atenção operacional
 
