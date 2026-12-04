@@ -68,7 +68,9 @@ function formatReport(r: SyncReport): string {
   const L: string[] = [];
   const mode = [r.sample ? `AMOSTRA de ${r.sample}` : 'COMPLETO', r.dryRun ? 'DRY-RUN (nada enviado ao CRM)' : 'ENVIANDO AO CRM'].join(' · ');
   L.push(`\n=== ${r.prontuario} · ${mode} ===`);
-  L.push(`Lotes buscados (${r.batches.length}): ${r.batches.slice(0, 8).map((b) => `${b.label} → ${b.records}`).join(' | ')}${r.batches.length > 8 ? ' | …' : ''}`);
+  L.push(`Lotes buscados (${r.batches.length}):`);
+  r.batches.slice(0, 40).forEach((b) => L.push(`  ${b.label} → ${b.records}`));
+  if (r.batches.length > 40) L.push(`  … (+${r.batches.length - 40}; use --json para ver todos)`);
   L.push(`Campos do 1º registro: ${r.fieldsSeen.join(', ') || '—'}`);
   L.push(`Registros lidos: ${r.fetched} · válidos únicos: ${r.toSync} · duplicados: ${r.duplicates} · descartados: ${JSON.stringify(r.skipped)}`);
   if (r.fetchFailures.length) L.push(`Partes da busca que falharam: ${r.fetchFailures.join(', ')}`);

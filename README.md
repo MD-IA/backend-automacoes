@@ -28,7 +28,7 @@ Cada prontuário é um *adapter* (`src/adapters/`) que sabe **paginar e normaliz
 ### AsaSaúde — diferente dos demais
 
 A API da AsaSaúde é de **agendamento**: **não existe rota para listar todos os pacientes**. Só se descobre paciente pelos agendamentos.
-Usamos `POST /api-proximos-agendamento` (somente leitura), em **janelas de 7 dias** a partir de hoje (17 janelas ≈ 119 dias), com
+Usamos `POST /api-proximos-agendamento` (somente leitura), em **janelas de 7 dias** a partir de hoje (17 janelas ≈ 119 dias, configurável), com
 `Authorization: <token>` (base64 de `<id da instituição>:<hash>`). Consequências:
 
 - **Só entram pacientes com agendamento** no período, não a base inteira (nem quem só tem histórico).
@@ -37,6 +37,24 @@ Usamos `POST /api-proximos-agendamento` (somente leitura), em **janelas de 7 dia
   em pacientes diferentes, o que juntaria todos num só. Sem CPF válido, a identidade é nome+telefone.
 - Sem paginação documentada: o relatório mostra a contagem de cada janela para você ver se alguma parece truncada.
 - **Nunca** chamamos `api-agendamento-disparados` (ela marca como disparado e atrapalharia o fluxo de confirmação).
+
+**Descobrir a janela certa com o seu token** (a doc não diz se a rota devolve agendamentos passados). O período é
+`ASASAUDE_LOOKBACK_DAYS` (para trás, padrão 0) e `ASASAUDE_LOOKAHEAD_DAYS` (para frente, padrão 119). Teste sem enviar nada:
+
+```bash
+# Devolve agendamentos passados? (60 dias para trás, nada para frente). Se todas as janelas vierem 0, a API só olha para frente.
+ASASAUDE_LOOKBACK_DAYS=60 ASASAUDE_LOOKAHEAD_DAYS=0 API_TOKEN=<token> npm run sync -- --prontuario=asasaude --dry-run
+```
+
+```bash
+# Quanto a frente rende? (1 ano). Janela que vier com número redondo (100, 500…) pode estar truncada.
+ASASAUDE_LOOKAHEAD_DAYS=365 API_TOKEN=<token> npm run sync -- --prontuario=asasaude --dry-run
+```
+
+Na VPS (Docker), acrescente `-e` ao comando do `DEPLOY.md`, por exemplo
+`docker compose exec -e API_TOKEN -e ASASAUDE_LOOKBACK_DAYS=60 -e ASASAUDE_LOOKAHEAD_DAYS=0 sync-contatos node dist/cli.js --prontuario=asasaude --dry-run`.
+Para fixar o período definitivo, ponha os dois valores no `.env` e rode `docker compose up -d`.
+Erros da API vêm como `{"status":"error","msg":"…"}` (ex.: `Não autorizado.` com token errado) e aparecem no relatório.
 
 Campos enviados ao CRM (cada clínica usa as chaves de `metadata` que já usava):
 
@@ -74,7 +92,7 @@ Mantido igual: pausa de 2 s entre contatos, tudo é buscado **antes** de enviar,
 npm install
 cp .env.example .env   # ajuste; o servidor lê variáveis de ambiente (use `node --env-file=.env` ou o seu orquestrador)
 npm run dev            # servidor de webhook
-npm test               # 54 testes, sem rede
+npm test               # 56 testes, sem rede
 ```
 
 **Compatível com o Painel**: o corpo é o mesmo que ele já manda ao n8n. É só trocar a URL.

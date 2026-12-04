@@ -21,10 +21,19 @@ import type { Adapter, FetchContext, NormalizeResult, RawBatch } from '../types.
  *  - Janelas independentes: falha em uma é registrada e as demais seguem (como no Amplimed).
  */
 export const ASASAUDE_WINDOW_DAYS = 7;
-export const ASASAUDE_WINDOWS_AHEAD = 17; // ~119 dias à frente (a doc de exemplo usa ~16 semanas)
+/** Período varrido: de (hoje - lookbackDays) até (hoje + lookaheadDays - 1). Padrão: ~119 dias à frente (a doc de exemplo usa ~16 semanas). */
+export const ASASAUDE_DEFAULT_LOOKBACK_DAYS = 0;
+export const ASASAUDE_DEFAULT_LOOKAHEAD_DAYS = 119;
 const TIMEZONE = 'America/Sao_Paulo';
 
-export function asasaudeAdapter(baseUrl: string, now: () => Date = () => new Date()): Adapter {
+export interface AsaSaudeRange {
+  lookbackDays?: number;
+  lookaheadDays?: number;
+}
+
+export function asasaudeAdapter(baseUrl: string, now: () => Date = () => new Date(), range: AsaSaudeRange = {}): Adapter {
+  const lookback = Math.max(0, Math.floor(range.lookbackDays ?? ASASAUDE_DEFAULT_LOOKBACK_DAYS));
+  const lookahead = Math.max(0, Math.floor(range.lookaheadDays ?? ASASAUDE_DEFAULT_LOOKAHEAD_DAYS));
   return {
     id: 'asasaude',
     label: 'AsaSaúde',
@@ -32,9 +41,10 @@ export function asasaudeAdapter(baseUrl: string, now: () => Date = () => new Dat
 
     async *fetchBatches(ctx: FetchContext): AsyncGenerator<RawBatch> {
       const today = todayIn(TIMEZONE, now());
-      for (let k = 0; k < ASASAUDE_WINDOWS_AHEAD; k++) {
-        const inicio = plusDays(today, k * ASASAUDE_WINDOW_DAYS);
-        const fim = plusDays(inicio, ASASAUDE_WINDOW_DAYS - 1);
+      const first = plusDays(today, -lookback);
+      const last = plusDays(today, lookahead - 1); // último dia do período (inclusive)
+      for (let inicio = first; inicio <= last; inicio = plusDays(inicio, ASASAUDE_WINDOW_DAYS)) {
+        const fim = [plusDays(inicio, ASASAUDE_WINDOW_DAYS - 1), last].sort()[0]!; // não passa do fim do período
         const label = `${inicio}..${fim}`;
 
         let records: unknown[];
@@ -47,10 +57,12 @@ export function asasaudeAdapter(baseUrl: string, now: () => Date = () => new Dat
             timeoutMs: 120_000,
             signal: ctx.signal,
           });
-          const body = res.json as { agendamentos?: unknown; message?: unknown } | null;
+          const body = res.json as { agendamentos?: unknown; status?: unknown; msg?: unknown } | null;
           if (body === null) records = [];
           else if (Array.isArray(body.agendamentos)) records = body.agendamentos;
-          else throw new Error(`AsaSaúde: resposta sem "agendamentos"${typeof body === 'object' ? ` (campos: ${Object.keys(body).join(', ')})` : ''}`);
+          // Formato de erro da API: { "status": "error", "msg": "Não autorizado." } (hoje vem com HTTP 403)
+          else if (body.status === 'error') throw new Error(`AsaSaúde recusou a requisição: ${str(body.msg) || 'sem mensagem'}`);
+          else throw new Error(`AsaSaúde: resposta sem "agendamentos" (campos: ${Object.keys(body).join(', ')})`);
         } catch (e) {
           if (ctx.signal?.aborted) throw e;
           ctx.onPartialFailure(label, e);

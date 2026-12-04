@@ -14,7 +14,7 @@ export function getAdapter(id: ProntuarioId): Adapter {
     case 'all4clinic':
       return all4clinicAdapter(config.all4clinicBaseUrl);
     case 'asasaude':
-      return asasaudeAdapter(config.asasaudeBaseUrl);
+      return asasaudeAdapter(config.asasaudeBaseUrl, undefined, { lookbackDays: config.asasaudeLookbackDays, lookaheadDays: config.asasaudeLookaheadDays });
   }
 }
 

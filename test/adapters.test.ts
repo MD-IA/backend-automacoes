@@ -152,7 +152,7 @@ test('All4Clinic: normalização (telefone cai para whatsapp, gênero, data)', (
 });
 
 // ---------- AsaSaúde ----------
-import { ASASAUDE_WINDOWS_AHEAD, ASASAUDE_WINDOW_DAYS, asasaudeAdapter } from '../src/adapters/asasaude.js';
+import { ASASAUDE_WINDOW_DAYS, asasaudeAdapter } from '../src/adapters/asasaude.js';
 import { isProntuarioId, LEGACY_WEBHOOK_PATHS } from '../src/adapters/index.js';
 
 test('AsaSaúde: POST com query (sem corpo), Authorization cru, janelas de 7 dias consecutivas à frente', async () => {
@@ -160,7 +160,7 @@ test('AsaSaúde: POST com query (sem corpo), Authorization cru, janelas de 7 dia
   const a = asasaudeAdapter('https://asa.test/api', () => new Date('2026-06-10T15:00:00Z'));
   const batches = await collect(a.fetchBatches(ctx(http)));
 
-  assert.equal(batches.length, ASASAUDE_WINDOWS_AHEAD);
+  assert.equal(batches.length, 17); // 119 dias / 7
   const c0 = http.calls[0]!;
   assert.equal(c0.method, 'POST');
   assert.equal(c0.body, undefined);
@@ -177,13 +177,16 @@ test('AsaSaúde: POST com query (sem corpo), Authorization cru, janelas de 7 dia
 test('AsaSaúde: janela com erro/formato estranho é registrada e as outras seguem', async () => {
   const http = new FakeHttp((_r, n) => {
     if (n === 1) throw new Error('timeout');
-    if (n === 2) return ok({ status: 'error', message: 'token inválido' });
+    if (n === 2) return ok({ status: 'error', msg: 'Não autorizado.' });
     return ok({ agendamentos: n === 3 ? [{ paciente: 'Ana' }] : [] });
   });
   const c = ctx(http);
   const batches = await collect(asasaudeAdapter('https://asa.test/api').fetchBatches(c));
   assert.equal(c.failures.length, 2);
-  assert.equal(batches.length, ASASAUDE_WINDOWS_AHEAD - 2);
+  assert.equal(batches.length, 17 - 2);
+  const msgs: string[] = [];
+  await collect(asasaudeAdapter('https://asa.test/api').fetchBatches(ctx(new FakeHttp(() => ok({ status: 'error', msg: 'Não autorizado.' })), { onPartialFailure: (_l, e) => msgs.push((e as Error).message) })));
+  assert.match(msgs[0]!, /Não autorizado/);
 });
 
 test('AsaSaúde: normalização (telefone só dígitos, CPF válido, nome como veio)', () => {
@@ -215,4 +218,20 @@ test('AsaSaúde: mesmo paciente em dois agendamentos (CPF válido ou nome+telefo
 test('registro: asasaude é um prontuário válido e tem alias de webhook', () => {
   assert.ok(isProntuarioId('asasaude'));
   assert.equal(LEGACY_WEBHOOK_PATHS['importacao-asasaude'], 'asasaude');
+});
+
+test('AsaSaúde: período configurável (lookback + lookahead) em janelas de 7 dias, sem passar do fim', async () => {
+  const http = new FakeHttp(() => ok({ agendamentos: [] }));
+  const a = asasaudeAdapter('https://asa.test/api', () => new Date('2026-06-10T15:00:00Z'), { lookbackDays: 14, lookaheadDays: 10 });
+  const batches = await collect(a.fetchBatches(ctx(http)));
+  // período: 2026-05-27 .. 2026-06-19 (hoje-14 até hoje+9)
+  assert.deepEqual(batches.map((b) => b.label), ['2026-05-27..2026-06-02', '2026-06-03..2026-06-09', '2026-06-10..2026-06-16', '2026-06-17..2026-06-19']);
+  assert.equal((http.calls[0]!.query as any).data_inicio, '2026-05-27');
+});
+
+test('AsaSaúde: só passado (lookahead 0) varre apenas até ontem', async () => {
+  const http = new FakeHttp(() => ok({ agendamentos: [] }));
+  const a = asasaudeAdapter('https://asa.test/api', () => new Date('2026-06-10T15:00:00Z'), { lookbackDays: 7, lookaheadDays: 0 });
+  const batches = await collect(a.fetchBatches(ctx(http)));
+  assert.deepEqual(batches.map((b) => b.label), ['2026-06-03..2026-06-09']);
 });
