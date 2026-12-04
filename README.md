@@ -25,6 +25,19 @@ Cada prontuário é um *adapter* (`src/adapters/`) que sabe **paginar e normaliz
 | Falha numa requisição | aborta o job (nada vai ao CRM) | registra a janela e segue (`partial`) | retry com backoff; esgotou → aborta |
 | Chave de deduplicação | `patient_id` | CPF (ou nome+telefone) | `id` |
 
+### AsaSaúde — diferente dos demais
+
+A API da AsaSaúde é de **agendamento**: **não existe rota para listar todos os pacientes**. Só se descobre paciente pelos agendamentos.
+Usamos `POST /api-proximos-agendamento` (somente leitura), em **janelas de 7 dias** a partir de hoje (17 janelas ≈ 119 dias), com
+`Authorization: <token>` (base64 de `<id da instituição>:<hash>`). Consequências:
+
+- **Só entram pacientes com agendamento** no período, não a base inteira (nem quem só tem histórico).
+- A rota **só devolve agendamentos que ainda não tiveram o disparo de confirmação por WhatsApp**; quem já foi disparado não aparece.
+- Vem **nome, telefone e CPF** (sem nascimento, sexo ou id do paciente). O CPF só é aceito se for válido: a doc mostra `99999999999`
+  em pacientes diferentes, o que juntaria todos num só. Sem CPF válido, a identidade é nome+telefone.
+- Sem paginação documentada: o relatório mostra a contagem de cada janela para você ver se alguma parece truncada.
+- **Nunca** chamamos `api-agendamento-disparados` (ela marca como disparado e atrapalharia o fluxo de confirmação).
+
 Campos enviados ao CRM (cada clínica usa as chaves de `metadata` que já usava):
 
 | | `name` | `phoneNumber` | `metadata` |
@@ -32,6 +45,7 @@ Campos enviados ao CRM (cada clínica usa as chaves de `metadata` que já usava)
 | Feegow | `nome` | `celular` só dígitos | `sexo`, `data_nascimento`, `aniversario`, `patient_id` |
 | Amplimed | `nomeSocial` formatado (`SILVA, ANA` → `Ana Silva`) | `celular` como vem | `CPF`, `data-de-nascimento`, `aniversario` |
 | All4Clinic | `full_name` | `phone` ou `whatsapp`, só dígitos | `sexo`, `data_nascimento`, `aniversario`, `patient_id` |
+| AsaSaúde | `paciente` | `telefone1`, só dígitos | `CPF` (só se válido) |
 
 Todos: `tagNames: ["Paciente"]`, `upsert: true`, `upsertTagOperation: INSERTIFNOTEXISTS`.
 
@@ -60,7 +74,7 @@ Mantido igual: pausa de 2 s entre contatos, tudo é buscado **antes** de enviar,
 npm install
 cp .env.example .env   # ajuste; o servidor lê variáveis de ambiente (use `node --env-file=.env` ou o seu orquestrador)
 npm run dev            # servidor de webhook
-npm test               # 46 testes, sem rede
+npm test               # 54 testes, sem rede
 ```
 
 **Compatível com o Painel**: o corpo é o mesmo que ele já manda ao n8n. É só trocar a URL.
@@ -73,7 +87,7 @@ curl -X POST http://localhost:3000/webhook/importacao-fgw \
 curl -H 'x-webhook-secret: <WEBHOOK_SECRET>' http://localhost:3000/jobs/<jobId>   # status + relatório
 ```
 
-Aliases: `/webhook/importacao-fgw`, `/webhook/importacao-amplimed`, `/webhook/importacao-all4clinic`, ou `POST /sync` com `prontuario_type`.
+Aliases: `/webhook/importacao-fgw`, `/webhook/importacao-amplimed`, `/webhook/importacao-all4clinic`, `/webhook/importacao-asasaude`, ou `POST /sync` com `prontuario_type` (`feegow`, `amplimed`, `all4clinic`, `asasaude`).
 
 ### Testar sem sincronizar a clínica inteira
 

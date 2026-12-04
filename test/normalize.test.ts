@@ -46,3 +46,16 @@ test('máscaras para prévia', () => {
   const m = maskContact({ sourceId: '7', name: 'Ana Souza', phoneNumber: '11988887777', metadata: { CPF: '12345678900', patient_id: '7', data_nascimento: '01/12/1985' } });
   assert.deepEqual(m, { sourceId: '7', name: 'Ana S.', phoneNumber: '*******7777', metadata: { CPF: '*********00', patient_id: '7', data_nascimento: '01/12/1985' } });
 });
+
+import { plusDays, validCpf } from '../src/util/normalize.js';
+
+test('validCpf aceita válido (com ou sem máscara) e rejeita placeholder, repetidos e dígito errado', () => {
+  assert.equal(validCpf('529.982.247-25'), '52998224725');
+  assert.equal(validCpf('52998224725'), '52998224725');
+  for (const v of ['99999999999', '00000000000', '11111111111', '52998224726', '123', '', null, undefined]) assert.equal(validCpf(v), '');
+});
+
+test('plusDays', () => {
+  assert.equal(plusDays('2026-02-26', 3), '2026-03-01');
+  assert.equal(plusDays('2026-12-30', 7), '2027-01-06');
+});

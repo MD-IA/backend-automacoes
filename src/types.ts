@@ -1,4 +1,4 @@
-export type ProntuarioId = 'feegow' | 'amplimed' | 'all4clinic';
+export type ProntuarioId = 'feegow' | 'amplimed' | 'all4clinic' | 'asasaude';
 
 /** Contato já normalizado e pronto para o CRM. Cada adapter monta o `metadata` com as chaves da sua conta. */
 export interface Contact {

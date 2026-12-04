@@ -150,3 +150,69 @@ test('All4Clinic: normalização (telefone cai para whatsapp, gênero, data)', (
   assert.deepEqual(a.normalize({ id: 'u3', full_name: 'Z', phone: null, whatsapp: null }), { skip: 'sem_telefone' });
   assert.deepEqual(a.normalize({ full_name: 'Z', phone: '11999999999' }), { skip: 'sem_id' });
 });
+
+// ---------- AsaSaúde ----------
+import { ASASAUDE_WINDOWS_AHEAD, ASASAUDE_WINDOW_DAYS, asasaudeAdapter } from '../src/adapters/asasaude.js';
+import { isProntuarioId, LEGACY_WEBHOOK_PATHS } from '../src/adapters/index.js';
+
+test('AsaSaúde: POST com query (sem corpo), Authorization cru, janelas de 7 dias consecutivas à frente', async () => {
+  const http = new FakeHttp(() => ok({ agendamentos: [] }));
+  const a = asasaudeAdapter('https://asa.test/api', () => new Date('2026-06-10T15:00:00Z'));
+  const batches = await collect(a.fetchBatches(ctx(http)));
+
+  assert.equal(batches.length, ASASAUDE_WINDOWS_AHEAD);
+  const c0 = http.calls[0]!;
+  assert.equal(c0.method, 'POST');
+  assert.equal(c0.body, undefined);
+  assert.equal(c0.url, 'https://asa.test/api/api-proximos-agendamento');
+  assert.equal(c0.headers?.Authorization, 'TOKEN'); // sem "Bearer"
+  assert.deepEqual(c0.query, { data_inicio: '2026-06-10', data_fim: '2026-06-16', envio_final_semana: 0 });
+  // janela seguinte começa no dia seguinte ao fim da anterior (sem sobreposição nem buraco)
+  assert.equal((http.calls[1]!.query as any).data_inicio, '2026-06-17');
+  assert.equal(ASASAUDE_WINDOW_DAYS, 7);
+  // nunca chama a rota que MARCA disparo
+  assert.ok(http.calls.every((c) => !c.url.includes('disparados') && !c.url.includes('status')));
+});
+
+test('AsaSaúde: janela com erro/formato estranho é registrada e as outras seguem', async () => {
+  const http = new FakeHttp((_r, n) => {
+    if (n === 1) throw new Error('timeout');
+    if (n === 2) return ok({ status: 'error', message: 'token inválido' });
+    return ok({ agendamentos: n === 3 ? [{ paciente: 'Ana' }] : [] });
+  });
+  const c = ctx(http);
+  const batches = await collect(asasaudeAdapter('https://asa.test/api').fetchBatches(c));
+  assert.equal(c.failures.length, 2);
+  assert.equal(batches.length, ASASAUDE_WINDOWS_AHEAD - 2);
+});
+
+test('AsaSaúde: normalização (telefone só dígitos, CPF válido, nome como veio)', () => {
+  const a = asasaudeAdapter('x');
+  const r = a.normalize({ id: 12630451, paciente: 'Matheus Souza', telefone1: '(38) 99956-6564', cpf: '529.982.247-25', data: '2026-06-10 09:00:00' }) as any;
+  assert.equal(r.contact.name, 'Matheus Souza');
+  assert.equal(r.contact.phoneNumber, '38999566564');
+  assert.deepEqual(r.contact.metadata, { CPF: '52998224725' });
+  assert.ok(!r.contact.sourceId.includes('529'), 'sourceId não pode expor o CPF');
+  assert.deepEqual(a.normalize({ paciente: '', telefone1: '38999566564' }), { skip: 'sem_nome' });
+  assert.deepEqual(a.normalize({ paciente: 'Ana', telefone1: '' }), { skip: 'sem_telefone' });
+});
+
+test('AsaSaúde: CPF placeholder (99999999999) não vira CPF nem junta pacientes diferentes', () => {
+  const a = asasaudeAdapter('x');
+  const c1 = (a.normalize({ paciente: 'Matheus', telefone1: '(38) 99956-6564', cpf: '99999999999' }) as any).contact;
+  const c2 = (a.normalize({ paciente: 'Romeu', telefone1: '(38) 99956-6565', cpf: '99999999999' }) as any).contact;
+  assert.equal(c1.metadata.CPF, '');
+  assert.notEqual(a.dedupeKey(c1), a.dedupeKey(c2));
+});
+
+test('AsaSaúde: mesmo paciente em dois agendamentos (CPF válido ou nome+telefone) deduplica', () => {
+  const a = asasaudeAdapter('x');
+  const k = (raw: object) => a.dedupeKey((a.normalize(raw) as any).contact);
+  assert.equal(k({ paciente: 'Ana', telefone1: '(38) 90000-0001', cpf: '529.982.247-25' }), k({ paciente: 'Ana Maria', telefone1: '(38) 90000-0002', cpf: '52998224725' }));
+  assert.equal(k({ paciente: 'Bia', telefone1: '(38) 90000-0003', cpf: '' }), k({ paciente: 'BIA', telefone1: '38900000003' }));
+});
+
+test('registro: asasaude é um prontuário válido e tem alias de webhook', () => {
+  assert.ok(isProntuarioId('asasaude'));
+  assert.equal(LEGACY_WEBHOOK_PATHS['importacao-asasaude'], 'asasaude');
+});

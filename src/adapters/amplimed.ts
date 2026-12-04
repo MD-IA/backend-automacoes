@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { stableId } from '../util/ids.js';
 import { birthdayOf, digitsOnly, formatPersonName, minusDays, str, toBrDate, todayIn } from '../util/normalize.js';
 import type { Adapter, FetchContext, NormalizeResult, RawBatch } from '../types.js';
 
@@ -66,7 +66,7 @@ export function amplimedAdapter(baseUrl: string, now: () => Date = () => new Dat
       const key = digitsOnly(cpf) || `${name.toLowerCase()}|${digitsOnly(phoneNumber)}`;
       return {
         contact: {
-          sourceId: createHash('sha1').update(key).digest('hex').slice(0, 12), // hash: não loga CPF/nome
+          sourceId: stableId(key), // hash: não loga CPF/nome
           name,
           phoneNumber,
           metadata: { CPF: cpf, 'data-de-nascimento': nascimento, aniversario: birthdayOf(nascimento) },

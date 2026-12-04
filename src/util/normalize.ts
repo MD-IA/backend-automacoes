@@ -53,3 +53,23 @@ export function minusDays(ymd: string, days: number): string {
   const [y, m, d] = ymd.split('-').map(Number) as [number, number, number];
   return new Date(Date.UTC(y, m - 1, d - days)).toISOString().slice(0, 10);
 }
+
+/** Soma `days` dias a uma data yyyy-MM-dd. */
+export const plusDays = (ymd: string, days: number): string => minusDays(ymd, -days);
+
+/**
+ * Devolve o CPF (só dígitos) se for plausível, senão ''.
+ * Rejeita 11 dígitos iguais (00000000000, 99999999999 — placeholders comuns em cadastro de clínica) e dígitos verificadores errados.
+ * Importante para deduplicar: placeholder igual em pacientes diferentes colapsaria todos num só.
+ */
+export function validCpf(v: unknown): string {
+  const d = digitsOnly(v);
+  if (d.length !== 11 || /^(\d)\1{10}$/.test(d)) return '';
+  const check = (len: number) => {
+    let sum = 0;
+    for (let i = 0; i < len; i++) sum += Number(d[i]) * (len + 1 - i);
+    const r = (sum * 10) % 11;
+    return r === 10 ? 0 : r;
+  };
+  return check(9) === Number(d[9]) && check(10) === Number(d[10]) ? d : '';
+}

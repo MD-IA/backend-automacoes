@@ -16,6 +16,7 @@ export const config = {
   feegowBaseUrl: process.env.FEEGOW_BASE_URL ?? 'https://api.feegow.com',
   amplimedBaseUrl: process.env.AMPLIMED_BASE_URL ?? 'https://integracoes.amplimed.com.br',
   all4clinicBaseUrl: process.env.ALL4CLINIC_BASE_URL ?? 'https://api.all4clinic.com.br',
+  asasaudeBaseUrl: process.env.ASASAUDE_BASE_URL ?? 'https://sistema.asasaude.app.br/api',
   supabaseUrl: process.env.SUPABASE_URL ?? '',
   supabaseServiceKey: process.env.SUPABASE_SERVICE_KEY ?? '',
 };

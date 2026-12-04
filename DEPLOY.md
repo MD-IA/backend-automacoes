@@ -105,6 +105,7 @@ Este serviço substitui os workflows do n8n. A única mudança necessária é no
 | Feegow | `https://<seu-n8n>/webhook/importacao-fgw` | `https://sync.seudominio.com.br/webhook/importacao-fgw` |
 | Amplimed | `.../webhook/importacao-amplimed` | `https://sync.seudominio.com.br/webhook/importacao-amplimed` |
 | All4Clinic | `.../webhook/importacao-all4clinic` | `https://sync.seudominio.com.br/webhook/importacao-all4clinic` |
+| AsaSaúde | — (novo, não existia no n8n) | `https://sync.seudominio.com.br/webhook/importacao-asasaude` (com `prontuario_type: "asasaude"`) |
 
 E **adicione um header** em todas as chamadas: `x-webhook-secret: <o segredo do passo 3>`.
 O corpo do POST continua exatamente o mesmo. Depois que o Painel apontar para a URL nova, **o n8n não é mais usado por este fluxo** e os três workflows podem ser desativados.
