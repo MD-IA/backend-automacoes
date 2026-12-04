@@ -1,0 +1,13 @@
+services:
+  sync-contatos:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    # Só o proxy reverso (nginx/Caddy/Traefik) acessa; não exponha a porta na internet
+    ports:
+      - "127.0.0.1:3000:3000"
+    # O app para de enviar após o contato atual ao receber SIGTERM (até 25 s)
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }

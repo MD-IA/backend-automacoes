@@ -86,11 +86,25 @@ O relatório mostra `fetched`, `skipped` (por motivo), `duplicates`, `toSync`, `
 
 ## Atenção operacional
 
-- **Precisa de processo persistente** (VM/container/Railway/Fly). Com 2 s por contato, 2.000 pacientes ≈ 67 min e 5.000 ≈ 2,8 h:
-  não cabe em função serverless (Vercel/Edge Function). Jobs ficam em memória: se o processo reiniciar, o Painel dispara de novo (o upsert é idempotente).
+- **Precisa de processo persistente** (VPS/container). Com 2 s por contato, 2.000 pacientes ≈ 67 min e 5.000 ≈ 2,8 h:
+  não cabe em função serverless (Vercel/Edge Function) sem reescrever em etapas com estado externo. Jobs ficam em memória:
+  se o processo reiniciar, o Painel dispara de novo (o upsert é idempotente). Rode **uma única instância**.
 - **Logs não trazem nome, telefone nem CPF** — só id do paciente, contagens e status. A única exceção é um eventual eco
   do CRM dentro da mensagem de erro (truncada em 120 caracteres).
 - Os exports do n8n trazem **tokens e dados reais de pacientes** (`pinData`). Não versione (o `.gitignore` já bloqueia `*.n8n.json`).
+
+## Deploy na VPS (Docker)
+
+```bash
+git clone <repo> && cd sincronizacao-de-contatos-crm
+cp .env.example .env     # defina WEBHOOK_SECRET (openssl rand -hex 32) e, se quiser, SUPABASE_*
+docker compose up -d --build
+docker compose logs -f
+```
+
+O container escuta só em `127.0.0.1:3000`. Publique via o proxy reverso que você já usa para o n8n (HTTPS obrigatório,
+pois o corpo leva tokens) e configure o Painel para chamar `https://<seu-dominio>/webhook/importacao-fgw` etc. com o header `x-webhook-secret`.
+Atualizar: `git pull && docker compose up -d --build` (o `SIGTERM` deixa o job parar após o contato atual).
 
 ## Adicionando um prontuário
 
