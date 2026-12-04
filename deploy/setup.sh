@@ -44,7 +44,7 @@ if [ -n "$DOMAIN" ]; then
   fi
   if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -qE '[:.](80|443)$' \
      && ! docker compose ps --services --status running 2>/dev/null | grep -qx caddy; then
-    warn "As portas 80/443 já estão em uso (provavelmente por outro proxy, ex.: o do n8n). Não vou subir o Caddy."
+    warn "As portas 80/443 já estão em uso (por outro programa, ex.: nginx/apache). Não vou subir o Caddy."
     warn "O app ficará em 127.0.0.1:3000; aponte o seu proxy atual para ele (veja DEPLOY.md, seção 'Já tenho proxy')."
   else
     HTTPS=1

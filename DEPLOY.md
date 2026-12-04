@@ -10,8 +10,9 @@ e apertar Enter. Se algo der erro, copie a mensagem e me mande.
    (o Painel manda tokens no corpo da chamada, então HTTP puro não é seguro).
 3. **O IP da VPS** (aparece no painel da Hostinger).
 
-> **O n8n roda nesta mesma VPS?** Se sim, ele já usa as portas 80/443 e o script avisa e não sobe o HTTPS próprio.
-> Veja a seção [Já tenho um proxy](#já-tenho-um-proxy-n8n-na-mesma-vps) no fim.
+> **VPS nova ou sem nada rodando nela?** Então é só seguir os passos. O script só se comporta diferente se já houver
+> outro programa (nginx, apache etc.) usando as portas 80/443: nesse caso ele avisa e não sobe o HTTPS próprio.
+> Veja [Já tem outro programa nas portas 80/443?](#já-tem-outro-programa-nas-portas-80443) no fim.
 
 ## 1) Apontar o subdomínio para a VPS
 
@@ -97,7 +98,7 @@ Para limpar as variáveis do terminal: `unset API_TOKEN CRM_API_TOKEN`.
 
 ## 7) Ligar o Painel no serviço novo
 
-No lugar onde o Painel hoje chama o n8n (a função do Supabase que faz o `POST`), troque:
+Este serviço substitui os workflows do n8n. A única mudança necessária é no Painel: onde ele hoje chama o n8n (a função do Supabase que faz o `POST`), troque:
 
 | Prontuário | URL antiga (n8n) | URL nova |
 |---|---|---|
@@ -106,7 +107,8 @@ No lugar onde o Painel hoje chama o n8n (a função do Supabase que faz o `POST`
 | All4Clinic | `.../webhook/importacao-all4clinic` | `https://sync.seudominio.com.br/webhook/importacao-all4clinic` |
 
 E **adicione um header** em todas as chamadas: `x-webhook-secret: <o segredo do passo 3>`.
-O corpo do POST continua exatamente o mesmo. Recomendo trocar **uma clínica por vez** e deixar o n8n ativo até confirmar.
+O corpo do POST continua exatamente o mesmo. Depois que o Painel apontar para a URL nova, **o n8n não é mais usado por este fluxo** e os três workflows podem ser desativados.
+Se preferir ir com cautela, troque **uma clínica por vez** e desative cada workflow antigo só depois de conferir no CRM (opcional).
 
 A resposta é `202` com um `jobId` (a sincronização roda em segundo plano). Para acompanhar:
 
@@ -153,17 +155,21 @@ O serviço **volta sozinho** se a VPS reiniciar. Se reiniciar no meio de uma sin
 - **`409`** — já existe uma sincronização dessa clínica rodando; espere terminar (veja `/jobs/<id>`).
 - **Certificado HTTPS não sai / navegador reclama** — o DNS ainda não aponta para a VPS (passo 1) ou as portas **80 e 443**
   estão bloqueadas: no painel da Hostinger, *VPS → Segurança → Firewall*, libere TCP 80 e 443. Depois: `docker compose restart caddy`.
-- **O script avisou que 80/443 estão em uso** — outro serviço (provavelmente o proxy do n8n) já usa essas portas; veja abaixo.
+- **O script avisou que 80/443 estão em uso** — outro programa da VPS já usa essas portas; veja a última seção.
 - **`docker: command not found` depois do script** — feche e abra o terminal e rode o script de novo.
 - **Quero ver as configurações** — `cat .env` (o arquivo tem o segredo; não compartilhe).
 
-## Já tenho proxy (n8n na mesma VPS)
+## Já tem outro programa nas portas 80/443?
 
-Se as portas 80/443 já são usadas pelo proxy do n8n (Traefik, Nginx, Caddy…), este serviço não sobe o próprio HTTPS:
-ele fica em `127.0.0.1:3000` (só dentro da VPS) e você aponta o proxy existente para ele.
+Se o script avisou que as portas 80/443 já estão em uso, não sobe o próprio HTTPS: o serviço fica em `127.0.0.1:3000`
+(só dentro da VPS) e você aponta o programa que já usa essas portas para ele. Para ver quem está usando:
 
-- **Nginx:** em um novo `server { server_name sync.seudominio.com.br; … location / { proxy_pass http://127.0.0.1:3000; } }` com certificado (certbot).
-- **Caddy (próprio, fora do compose):** `sync.seudominio.com.br { reverse_proxy 127.0.0.1:3000 }`.
-- **Traefik em Docker:** me diga como o n8n está configurado que eu adapto o `docker-compose.yml` com as *labels* certas.
+```bash
+ss -ltnp | grep -E ':80 |:443 '
+```
 
-Se for esse seu caso, me avise **como o n8n roda hoje** (rode `docker ps` no terminal da VPS e me mande o resultado) e eu ajusto.
+- **Nginx:** crie um `server { server_name sync.seudominio.com.br; location / { proxy_pass http://127.0.0.1:3000; } }` e emita o certificado (certbot).
+- **Caddy (já instalado):** `sync.seudominio.com.br { reverse_proxy 127.0.0.1:3000 }`.
+- **Outro (Traefik, Apache…):** me mande o resultado do comando acima e de `docker ps`, que eu adapto a configuração.
+
+Se a VPS é só para este serviço e algo estranho está nas portas 80/443, me mande o resultado do comando acima.
