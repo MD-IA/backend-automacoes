@@ -1,0 +1,99 @@
+# Sincronização de contatos: prontuários → InfiniteCRM
+
+Substitui os workflows do n8n (`Exporta Contatos Feegow/Amplimed → InfiniteCRM`, `Sincronização de contatos All4Clinic`).
+Busca os pacientes na API do prontuário da clínica e faz **upsert** no InfiniteCRM com a etiqueta **Paciente**.
+
+```
+Painel ──POST──► webhook ──► adapter do prontuário ──► normaliza ──► descarta inválidos ──► deduplica ──► CRM (upsert + tag)
+                  (202)       (paginação própria)
+```
+
+Cada prontuário é um *adapter* (`src/adapters/`) que sabe **paginar e normalizar** o seu formato. O restante
+(deduplicação, retry, pausa entre envios, relatório) é compartilhado em `src/sync.ts`.
+
+## Como cada prontuário pagina (o ponto crítico)
+
+| | Feegow | Amplimed | All4Clinic |
+|---|---|---|---|
+| Endpoint | `GET /v1/api/patient/list` | `GET /pacientes/integration/pattient` | `GET /v1/external/patients` |
+| Auth | header `X-Access-Token` | headers `x-authorization` + `identifier: integracao-conex` | header `X-Api-Key` |
+| Tipo de paginação | **offset** em registros | **janela de datas** de atualização | **número da página** |
+| Tamanho | `limit=5000` | janelas de **89 dias** | `per_page=100` |
+| Como avança | 1ª chamada sem offset; depois `offset=5000, 10000…` | 51 janelas para trás: `[hoje-89k, hoje-89(k-1)]` (~12,4 anos) | `page=1, 2, 3…` |
+| Quando para | página com **menos de 5000** registros | sempre percorre as 51 janelas | primeira página **vazia** |
+| Resposta | `{ content: [...] }` | lista `[...]` | `{ data: [...] }` |
+| Falha numa requisição | aborta o job (nada vai ao CRM) | registra a janela e segue (`partial`) | retry com backoff; esgotou → aborta |
+| Chave de deduplicação | `patient_id` | CPF (ou nome+telefone) | `id` |
+
+Campos enviados ao CRM (cada clínica usa as chaves de `metadata` que já usava):
+
+| | `name` | `phoneNumber` | `metadata` |
+|---|---|---|---|
+| Feegow | `nome` | `celular` só dígitos | `sexo`, `data_nascimento`, `aniversario`, `patient_id` |
+| Amplimed | `nomeSocial` formatado (`SILVA, ANA` → `Ana Silva`) | `celular` como vem | `CPF`, `data-de-nascimento`, `aniversario` |
+| All4Clinic | `full_name` | `phone` ou `whatsapp`, só dígitos | `sexo`, `data_nascimento`, `aniversario`, `patient_id` |
+
+Todos: `tagNames: ["Paciente"]`, `upsert: true`, `upsertTagOperation: INSERTIFNOTEXISTS`.
+
+## Diferenças em relação aos workflows do n8n
+
+Mudanças **intencionais** (todas cobertas por teste):
+
+1. **Sem teto de 50 páginas no All4Clinic** — o workflow perdia silenciosamente pacientes acima de 5000.
+2. **Feegow deduplica por `patient_id`**, não por nome+e-mail (que descartava homônimos sem e-mail).
+3. **Pacientes sem telefone/nome/id são descartados antes** e contados no relatório. No n8n o Amplimed e o All4Clinic
+   mandavam telefone vazio ao CRM (os filtros existiam, mas estavam desconectados).
+4. **Data de nascimento sem depender de fuso** (`new Date()` + `toLocaleDateString` podia voltar um dia).
+5. **JSON montado por `JSON.stringify`** — o template do n8n quebrava com aspas no nome.
+6. **Feegow via `https`** (o workflow usava `http`, mandando o token em texto puro). Se a Feegow recusar, use `FEEGOW_BASE_URL`.
+7. **Tokens com `trim()`** (o do Feegow chega com `\t` no começo; o header do n8n tinha um espaço no nome).
+8. **Falha de busca nunca vira "sucesso com zero"**: se todas as janelas do Amplimed falham (token ruim) o job falha.
+9. **Webhook com segredo** (`x-webhook-secret`); o do n8n era aberto e recebe os tokens no corpo.
+10. **Pausa de 2 s também após erro** no CRM (no n8n o ramo de erro pulava a espera).
+
+Mantido igual: pausa de 2 s entre contatos, tudo é buscado **antes** de enviar, o CRM recebe o telefone do mesmo jeito,
+`upsertFields`/`getIfExists` de cada prontuário, e o upsert reenvia todo mundo a cada execução (idempotente).
+
+## Rodando
+
+```bash
+npm install
+cp .env.example .env   # ajuste; o servidor lê variáveis de ambiente (use `node --env-file=.env` ou o seu orquestrador)
+npm run dev            # servidor de webhook
+npm test               # 38 testes, sem rede
+```
+
+**Compatível com o Painel**: o corpo é o mesmo que ele já manda ao n8n. É só trocar a URL.
+
+```bash
+curl -X POST http://localhost:3000/webhook/importacao-fgw \
+  -H 'x-webhook-secret: <WEBHOOK_SECRET>' -H 'content-type: application/json' \
+  -d '{"conta_id":"...","automation_id":"...","api_token":"...","crm_api_token":"...","prontuario_type":"feegow"}'
+# 202 {"jobId":"...","status":"running"}   (409 se já houver uma execução dessa clínica)
+curl -H 'x-webhook-secret: <WEBHOOK_SECRET>' http://localhost:3000/jobs/<jobId>   # status + relatório
+```
+
+Aliases: `/webhook/importacao-fgw`, `/webhook/importacao-amplimed`, `/webhook/importacao-all4clinic`, ou `POST /sync` com `prontuario_type`.
+
+### Testar uma clínica antes de ligar de verdade
+
+```bash
+API_TOKEN=... npm run sync -- --prontuario=feegow --dry-run            # busca e valida, não toca no CRM
+API_TOKEN=... CRM_API_TOKEN=... npm run sync -- --prontuario=feegow --max-contacts=5   # envia só 5
+```
+
+O relatório mostra `fetched`, `skipped` (por motivo), `duplicates`, `toSync`, `synced`, `failed`, `fetchFailures`.
+
+## Atenção operacional
+
+- **Precisa de processo persistente** (VM/container/Railway/Fly). Com 2 s por contato, 2.000 pacientes ≈ 67 min e 5.000 ≈ 2,8 h:
+  não cabe em função serverless (Vercel/Edge Function). Jobs ficam em memória: se o processo reiniciar, o Painel dispara de novo (o upsert é idempotente).
+- **Logs não trazem nome, telefone nem CPF** — só id do paciente, contagens e status. A única exceção é um eventual eco
+  do CRM dentro da mensagem de erro (truncada em 120 caracteres).
+- Os exports do n8n trazem **tokens e dados reais de pacientes** (`pinData`). Não versione (o `.gitignore` já bloqueia `*.n8n.json`).
+
+## Adicionando um prontuário
+
+1. Crie `src/adapters/<nome>.ts` implementando `Adapter` (`fetchBatches` com a paginação dele, `normalize`, `dedupeKey`, `crmOptions`).
+2. Registre em `src/adapters/index.ts` (e em `ProntuarioId` em `src/types.ts`).
+3. Escreva os testes de paginação em `test/adapters.test.ts` com respostas sintéticas.

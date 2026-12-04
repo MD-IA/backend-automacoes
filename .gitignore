@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+# Exports do n8n contêm tokens e dados reais de pacientes (LGPD) — nunca versionar
+*.n8n.json
+n8n-exports/

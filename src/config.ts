@@ -1,0 +1,21 @@
+const num = (v: string | undefined, d: number) => {
+  const n = Number(v);
+  return v !== undefined && v !== '' && Number.isFinite(n) && n >= 0 ? n : d;
+};
+
+export const config = {
+  port: num(process.env.PORT, 3000),
+  webhookSecret: process.env.WEBHOOK_SECRET ?? '',
+  crmBaseUrl: process.env.CRM_BASE_URL ?? 'https://api.crm.infinitegear.app',
+  crmDelayMs: num(process.env.CRM_DELAY_MS, 2000),
+  http: {
+    maxRetries: num(process.env.HTTP_MAX_RETRIES, 6),
+    retryBaseMs: num(process.env.HTTP_RETRY_BASE_MS, 2000),
+    retryMaxMs: num(process.env.HTTP_RETRY_MAX_MS, 300_000),
+  },
+  feegowBaseUrl: process.env.FEEGOW_BASE_URL ?? 'https://api.feegow.com',
+  amplimedBaseUrl: process.env.AMPLIMED_BASE_URL ?? 'https://integracoes.amplimed.com.br',
+  all4clinicBaseUrl: process.env.ALL4CLINIC_BASE_URL ?? 'https://api.all4clinic.com.br',
+  supabaseUrl: process.env.SUPABASE_URL ?? '',
+  supabaseServiceKey: process.env.SUPABASE_SERVICE_KEY ?? '',
+};
