@@ -3,7 +3,7 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
-    # Só o proxy reverso (nginx/Caddy/Traefik) acessa; não exponha a porta na internet
+    # Acessível só pela própria VPS (e pelo Caddy, na rede interna do compose)
     ports:
       - "127.0.0.1:3000:3000"
     # O app para de enviar após o contato atual ao receber SIGTERM (até 25 s)
@@ -11,3 +11,24 @@ services:
     logging:
       driver: json-file
       options: { max-size: "20m", max-file: "5" }
+
+  # HTTPS automático. Só sobe com COMPOSE_PROFILES=https (o deploy/setup.sh liga isso no .env
+  # quando as portas 80/443 estão livres). Se você já tem um proxy nelas, não use.
+  caddy:
+    profiles: ["https"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [sync-contatos]
+    environment:
+      - DOMAIN=${DOMAIN:-}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

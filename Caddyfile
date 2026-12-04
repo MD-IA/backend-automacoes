@@ -1,0 +1,4 @@
+# HTTPS automático (Let's Encrypt) para o domínio definido em DOMAIN no .env
+{$DOMAIN} {
+	reverse_proxy sync-contatos:3000
+}

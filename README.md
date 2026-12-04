@@ -119,17 +119,10 @@ curl -X POST https://<seu-dominio>/sync -H 'x-webhook-secret: <segredo>' -H 'con
   do CRM dentro da mensagem de erro (truncada em 120 caracteres).
 - Os exports do n8n trazem **tokens e dados reais de pacientes** (`pinData`). Não versione (o `.gitignore` já bloqueia `*.n8n.json`).
 
-## Deploy na VPS (Docker)
+## Deploy na VPS
 
-```bash
-git clone <repo> && cd sincronizacao-de-contatos-crm
-cp .env.example .env     # defina WEBHOOK_SECRET (openssl rand -hex 32) e, se quiser, SUPABASE_*
-docker compose up -d --build
-docker compose logs -f
-```
-
-O container escuta só em `127.0.0.1:3000`. Publique via o proxy reverso que você já usa para o n8n (HTTPS obrigatório,
-pois o corpo leva tokens) e configure o Painel para chamar `https://<seu-dominio>/webhook/importacao-fgw` etc. com o header `x-webhook-secret`.
+Guia passo a passo para quem só tem acesso ao terminal da VPS: **[DEPLOY.md](DEPLOY.md)**.
+Resumo: `git clone …` → `bash deploy/setup.sh sync.seudominio.com.br` (instala Docker, gera o segredo, sobe com HTTPS automático via Caddy).
 Atualizar: `git pull && docker compose up -d --build` (o `SIGTERM` deixa o job parar após o contato atual).
 
 ## Adicionando um prontuário
