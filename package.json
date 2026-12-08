@@ -14,7 +14,11 @@
     "typecheck": "tsc --noEmit",
     "sync": "tsx src/cli.ts",
     "test": "CRM_DELAY_MS=0 tsx --test test/*.test.ts",
-    "ctl": "tsx src/ctl.ts"
+    "ctl": "tsx src/ctl.ts",
+    "demo": "tsx scripts/demo.ts",
+    "build:web": "npm --prefix web run build",
+    "dev:web": "npm --prefix web run dev",
+    "build:all": "npm run build && npm run build:web"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

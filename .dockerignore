@@ -7,3 +7,8 @@ dist
 *.n8n.json
 n8n-exports
 test
+**/node_modules
+**/dist
+scripts
+.demo
+data

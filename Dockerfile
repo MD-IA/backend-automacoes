@@ -1,3 +1,12 @@
+# 1) Interface web (React + Vite) -> /app/dist/web
+FROM node:22-alpine AS web
+WORKDIR /app/web
+COPY web/package*.json ./
+RUN npm ci
+COPY web ./
+RUN npm run build
+
+# 2) Servidor (TypeScript -> JavaScript)
 FROM node:22-alpine AS build
 WORKDIR /app
 COPY package*.json ./
@@ -6,6 +15,7 @@ COPY tsconfig*.json ./
 COPY src ./src
 RUN npm run build
 
+# 3) Imagem final: só o necessário para rodar
 FROM node:22-alpine
 ENV NODE_ENV=production \
     DATA_DIR=/data \
@@ -14,6 +24,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
+COPY --from=web /app/dist/web ./dist/web
 # Banco SQLite da plataforma (execuções, logs, conexões criptografadas): fica no volume /data
 RUN mkdir -p /data && chown node:node /data
 USER node

@@ -82,4 +82,7 @@ echo "Segredo do webhook (header x-webhook-secret): $SECRET"
 echo "  -> guarde num lugar seguro; fica também em $(pwd)/.env"
 echo "ATENÇÃO: copie também a APP_SECRET_KEY do .env para um lugar seguro. Sem ela, as Conexões salvas no banco não podem ser lidas."
 echo
-echo "Próximo passo: faça o teste com poucos pacientes (DEPLOY.md, passo 5). Depois, veja a seção \"Plataforma de automações\" do DEPLOY.md."
+echo "Próximo passo: crie seu usuário da interface web (pede a senha sem mostrar):"
+echo "  docker compose exec -it sync-contatos node dist/ctl.js user:add --username=seu-usuario"
+if [ "$HTTPS" = 1 ]; then echo "  e entre em https://$DOMAIN"; fi
+echo "Depois faça o teste com poucos pacientes (DEPLOY.md, passo 5)."

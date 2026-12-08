@@ -2,7 +2,7 @@
 
 Servidor único que roda **várias automações independentes**, com agendamento, webhooks de entrada, credenciais criptografadas e
 **logs pesquisáveis de 30 dias** (SQLite). Veja **[ARQUITETURA.md](ARQUITETURA.md)** para o desenho, o contrato de uma automação
-e como criar novas. Administração hoje pela CLI `ctl` (ver [DEPLOY.md](DEPLOY.md)); a interface web é a próxima fase.
+e como criar novas. Você acompanha tudo pela **interface web** (painel, execuções, busca nos logs, conexões, instâncias) e também pela CLI `ctl` — veja [DEPLOY.md](DEPLOY.md).
 
 Automações atuais: `sincronizar-pacientes` (abaixo) e `ping-http` (exemplo mínimo).
 
@@ -103,7 +103,7 @@ Mantido igual: pausa de 2 s entre contatos, tudo é buscado **antes** de enviar,
 npm install
 cp .env.example .env   # ajuste; o servidor lê variáveis de ambiente (use `node --env-file=.env` ou o seu orquestrador)
 npm run dev            # servidor de webhook
-npm test               # 101 testes, sem rede
+npm test               # 118 testes, sem rede
 ```
 
 **Compatível com o Painel**: o corpo é o mesmo que ele já manda ao n8n. É só trocar a URL.

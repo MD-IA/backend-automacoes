@@ -12,16 +12,16 @@ const Prontuario = z.enum(PRONTUARIO_IDS as [ProntuarioId, ...ProntuarioId[]]);
 
 const Input = z.object({
   /** Qual prontuário. Se faltar, vem da config da instância ou do sistema da Conexão. */
-  prontuario: Prontuario.optional(),
+  prontuario: Prontuario.optional().meta({ title: 'Prontuário', description: 'Vazio = usa o da instância (ou o sistema da conexão).' }),
   /** Credenciais na entrada (jeito do Painel). Sem elas, usa as Conexões da instância. */
-  api_token: z.string().trim().min(1).optional(),
-  crm_api_token: z.string().trim().min(1).optional(),
-  conta_id: z.string().trim().min(1).optional(),
-  automation_id: z.string().trim().min(1).optional(),
+  api_token: z.string().trim().min(1).optional().meta({ title: 'Token do prontuário', description: 'Vazio = usa a Conexão da instância.' }),
+  crm_api_token: z.string().trim().min(1).optional().meta({ title: 'Token do CRM', description: 'Vazio = usa a Conexão da instância.' }),
+  conta_id: z.string().trim().min(1).optional().meta({ title: 'Id da conta (Painel)' }),
+  automation_id: z.string().trim().min(1).optional().meta({ title: 'Id da automação (Painel)' }),
   /** Teste: busca e envia só N contatos válidos (1–100). */
-  sample: z.number().int().min(1).max(100).optional(),
+  sample: z.number().int().min(1).max(100).optional().meta({ title: 'Amostra (teste)', description: 'Busca e envia só N pacientes (1 a 100). Vazio = clínica inteira.' }),
   /** Teste: não envia nada ao CRM. */
-  dry_run: z.boolean().optional(),
+  dry_run: z.boolean().optional().meta({ title: 'Somente leitura', description: 'Não envia nada ao CRM; só busca e valida.' }),
 });
 
 const Config = z.object({ prontuario: Prontuario.optional() });

@@ -117,6 +117,28 @@ A resposta é `202` com um `jobId` (a sincronização roda em segundo plano). Pa
 curl -H "x-webhook-secret: SEU_SEGREDO" https://sync.seudominio.com.br/jobs/ID_DO_JOB
 ```
 
+## Interface web (acompanhar execuções e pesquisar logs)
+
+Depois do `setup.sh`, acesse `https://sync.seudominio.com.br` no navegador. Na primeira vez não existe nenhum usuário: crie o seu
+no terminal da VPS (a senha é pedida sem aparecer na tela; mínimo 10 caracteres):
+
+```bash
+docker compose exec -it sync-contatos node dist/ctl.js user:add --username=seu-usuario
+```
+
+Pronto: entre com esse usuário e senha. Para criar outros usuários, trocar senha ou desativar alguém: `ctl user:add`, `user:passwd`,
+`user:disable`, `user:list` (veja `ctl` sem argumentos). Pela própria interface (menu no canto superior direito) você também troca a senha e o tema.
+
+O que tem lá:
+
+- **Painel**: execuções das últimas 24 h e 7 dias, taxa de sucesso, o que está rodando (com progresso ao vivo) e o que precisa de atenção, mais um gráfico dos últimos 30 dias.
+- **Execuções**: lista com filtros (automação, instância, status, gatilho, período). Abra uma execução para ver **erros agrupados**,
+  linha do tempo, todas as chamadas HTTP, o resultado de **cada paciente** (com exportação em CSV) e a entrada/resultado.
+- **Busca nos logs**: digite nome, telefone (com ou sem máscara), CPF ou um pedaço de erro e veja em qual execução apareceu.
+- **Automações, Instâncias, Conexões, Webhooks recebidos**: cadastre e ligue/desligue tudo sem usar o terminal (as credenciais ficam criptografadas e nunca são mostradas de volta).
+
+Segurança: login obrigatório (5 erros bloqueiam por 15 minutos), sessão que expira em 12 h sem uso, cookie `HttpOnly`/`SameSite=Strict` (e `Secure` em HTTPS) e proteção CSRF.
+
 ## Plataforma de automações (banco, conexões, instâncias, logs)
 
 Além do Painel, o serviço agora é uma **plataforma de automações** (veja `ARQUITETURA.md`): guarda cada execução e seus logs

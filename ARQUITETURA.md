@@ -10,7 +10,7 @@ credenciais criptografadas e **logs pesquisáveis de 30 dias**. A plataforma nã
  Painel  POST /webhook/*  ──►  Registro de automações (descobre as pastas)
  CRM     POST /hooks/…    ──►  Fila de entrada DURÁVEL (grava antes de responder) ─► inbox
  Agendador (cron+fuso)    ──►  Motor de execução                                     runs
- ctl / (futura interface) ──►   • valida entrada (zod) e config da instância         run_events (+busca FTS)
+Interface web / ctl ────►   • valida entrada (zod) e config da instância         run_events (+busca FTS)
                                 • concorrência por chave, limite global, timeout     run_items  (+busca FTS)
                                 • cancelar, desligar com graça, recuperar no boot    state      (não expira)
                                Contexto (ctx) entregue a cada automação:             connections (AES-256-GCM)
@@ -93,7 +93,10 @@ Migrações em `src/platform/migrations.ts` (nunca edite uma antiga; acrescente)
 - Conexões: AES-256-GCM com chave derivada de `APP_SECRET_KEY` (perdeu a chave = perdeu as credenciais; guarde uma cópia).
 - Nada de token em texto claro no arquivo do banco, no WAL, nos eventos ou no stdout (testado).
 - `/hooks/*` autentica pelo token da instância (404 igual para instância inexistente ou token errado); as demais rotas pelo `WEBHOOK_SECRET`.
-- A interface web (fases seguintes) terá login com usuário e senha; hoje a administração é pela CLI `ctl`, dentro da VPS.
+- **Interface web** (`web/`, React + Vite + Tailwind, servida pelo mesmo servidor em `dist/web`): login com usuário e senha (scrypt),
+  sessão por cookie `HttpOnly` + `SameSite=Strict` (`Secure` em HTTPS), token CSRF em toda mutação, verificação de `Origin`, bloqueio de
+  tentativas (5 erros = 15 min), cabeçalhos de segurança (CSP, `X-Frame-Options`…). Os usuários são criados só pelo terminal (`ctl user:add`):
+  não há cadastro pela web. A administração por `ctl` continua disponível.
 
 ## Limitações conhecidas (v1)
 
@@ -111,8 +114,22 @@ Migrações em `src/platform/migrations.ts` (nunca edite uma antiga; acrescente)
 3. Testes com a rede simulada (veja `test/sync-automation.test.ts` e `test/platform-engine.test.ts`).
 4. `docker compose up -d --build`; depois cadastre a instância com `ctl instance:add …` (ver `DEPLOY.md`).
 
+## API da interface (`/api`, cookie de sessão)
+
+`/api/login|logout|me|status` · `/api/overview` · `/api/automations` (com JSON Schema de entrada e config, usado para gerar formulários) ·
+`/api/instances` (+ `enable`, `disable`, `rotate-token`, `run`) · `/api/connections` (nunca devolve segredos) ·
+`/api/runs` (filtros + paginação) · `/api/runs/:id` (`events`, `items`, `items.csv`, `errors` agrupados, `cancel`) · `/api/search` · `/api/inbox`.
+O andamento ao vivo é por atualização periódica (2 s enquanto a execução roda); não há SSE.
+
+## Desenvolvimento da interface
+
+```bash
+npm run build:all   # servidor + interface (dist/ e dist/web)
+npm run demo        # servidor com 30 dias de dados FALSOS em http://localhost:3100  (demo / demo-senha-123)
+npm run dev:web     # Vite com recarga automática (aponta /api para localhost:3000)
+```
+
 ## Próximas fases
 
-2. API `/api` + login + interface web (execuções, detalhe com erros agrupados, busca global, conexões, instâncias).
-3. Painel, andamento ao vivo (SSE) e "Executar agora" com formulário gerado do `input`.
-4. Alertas de falha, retomada (`checkpoint`) e as automações: confirmação de consulta e mídia → prontuário.
+3. Alertas de falha (e-mail/WhatsApp), retomada após reinício (`ctx.checkpoint`) e agendamento de relatórios.
+4. As automações: confirmação de consulta e mídia → prontuário (sob demanda).
