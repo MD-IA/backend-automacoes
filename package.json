@@ -13,7 +13,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "sync": "tsx src/cli.ts",
-    "test": "tsx --test test/*.test.ts"
+    "test": "CRM_DELAY_MS=0 tsx --test test/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

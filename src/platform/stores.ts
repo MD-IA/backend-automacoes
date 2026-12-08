@@ -585,8 +585,9 @@ export class InboxStore {
     this.db.run('UPDATE inbox SET status = ?, run_id = COALESCE(?, run_id), reason = ?, finished_at = ? WHERE id = ?', f.status, f.runId, f.reason, f.now ?? Date.now(), id);
   }
 
-  retryAt(id: number, at: number, reason?: string, runId?: string): void {
-    this.db.run("UPDATE inbox SET status = 'pending', next_attempt_at = ?, reason = ?, run_id = COALESCE(?, run_id) WHERE id = ?", at, reason, runId, id);
+  /** Volta para a fila para tentar de novo em `at`. Com `refund`, a tentativa não conta (ex.: só estava ocupado). */
+  retryAt(id: number, at: number, reason?: string, runId?: string, refund = false): void {
+    this.db.run("UPDATE inbox SET status = 'pending', next_attempt_at = ?, reason = ?, run_id = COALESCE(?, run_id), attempts = MAX(0, attempts - ?) WHERE id = ?", at, reason, runId, refund ? 1 : 0, id);
   }
 
   /** No boot: o que estava "processing" volta para a fila (entrega pelo menos uma vez). */
