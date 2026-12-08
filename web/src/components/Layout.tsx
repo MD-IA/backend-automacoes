@@ -7,7 +7,7 @@ import { cn } from '../lib/cn';
 import { useTheme, type ThemeChoice } from '../lib/theme';
 import { useQueryClient } from '@tanstack/react-query';
 import { useToast } from './Toast';
-import { Button, Field, IconButton, Input, Modal, Segmented } from './ui';
+import { Button, Ecg, Field, IconButton, Input, Modal, Segmented } from './ui';
 
 const NAV = [
   { to: '/', label: 'Painel', icon: LayoutDashboard, end: true },
@@ -29,10 +29,10 @@ export function Layout() {
       {drawer && <div className="fixed inset-0 z-30 bg-black/40 lg:hidden" onClick={() => setDrawer(false)} />}
       <aside className={cn('fixed inset-y-0 left-0 z-40 flex w-60 flex-col border-r bg-surface transition-transform lg:sticky lg:top-0 lg:h-screen lg:translate-x-0', drawer ? 'translate-x-0' : '-translate-x-full')}>
         <div className="flex h-14 items-center gap-2.5 px-4">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent text-accent-fg">
-            <Workflow size={17} />
+          <div className="leading-tight">
+            <span className="block text-[15px] font-semibold tracking-tight">MD.IA</span>
+            <span className="block text-[10.5px] font-semibold tracking-[0.18em] text-eyebrow uppercase">Automações</span>
           </div>
-          <span className="font-semibold tracking-tight">Automações</span>
           <IconButton label="Fechar menu" className="ml-auto lg:hidden" onClick={() => setDrawer(false)}>
             <X size={18} />
           </IconButton>
@@ -58,7 +58,8 @@ export function Layout() {
             <UserMenu />
           </div>
         </header>
-        <main className="mx-auto max-w-[1280px] px-3 py-5 sm:px-6 sm:py-7">
+        <main className="mx-auto max-w-[1280px] px-3 pb-5 sm:px-6 sm:pb-7">
+          <Ecg className="mb-4 h-12 sm:h-14" />
           <Outlet />
         </main>
       </div>
@@ -117,7 +118,7 @@ function UserMenu() {
         <ChevronDown size={14} className="text-faint" />
       </button>
       {open && (
-        <div role="menu" className="slide-in absolute right-0 mt-2 w-64 rounded-xl border bg-surface p-3 shadow-[var(--shadow-lg)]">
+        <div role="menu" className="slide-in absolute right-0 mt-2 w-64 rounded-[14px] border bg-surface p-3 shadow-[var(--shadow-lg)]">
           <p className="px-1 pb-2 text-xs text-muted">Tema</p>
           <ThemeSwitch value={theme} onChange={setTheme} />
           <div className="my-3 border-t" />

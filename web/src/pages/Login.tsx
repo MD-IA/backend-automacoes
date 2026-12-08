@@ -1,10 +1,10 @@
-import { Terminal, Workflow } from 'lucide-react';
+import { Terminal } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError, post, setCsrf } from '../api/client';
 import { useMe, useStatus } from '../api/queries';
 import { useQueryClient } from '@tanstack/react-query';
-import { Button, CopyButton, Field, Input } from '../components/ui';
+import { Button, CopyButton, Ecg, Field, Input } from '../components/ui';
 
 export function Login() {
   const [params] = useSearchParams();
@@ -41,14 +41,15 @@ export function Login() {
   return (
     <div className="flex min-h-screen items-center justify-center px-4 py-10">
       <div className="w-full max-w-sm">
+        <Ecg className="mb-6 h-14" />
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-accent text-accent-fg shadow-lg">
-            <Workflow size={24} />
-          </div>
-          <h1 className="text-2xl font-semibold tracking-tight">Automações</h1>
-          <p className="mt-1 text-sm text-muted">Entre para acompanhar execuções e logs.</p>
+          <p className="text-[15px] font-semibold tracking-tight">MD.IA</p>
+          <p className="mt-0.5 text-xs font-semibold tracking-[0.18em] text-eyebrow uppercase">Automações</p>
+          <hr className="rule-gold mt-3" />
+          <h1 className="mt-5 text-2xl font-semibold tracking-tight">Entre na sua conta</h1>
+          <p className="mt-1 text-sm text-muted">Acompanhe execuções e logs.</p>
         </div>
-        <form onSubmit={submit} className="space-y-4 rounded-2xl border bg-surface p-5 shadow-[var(--shadow)]">
+        <form onSubmit={submit} className="card-surface space-y-4 rounded-2xl border p-5 shadow-[var(--shadow)]">
           <Field label="Usuário">{(id) => <Input id={id} autoFocus autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} />}</Field>
           <Field label="Senha">{(id) => <Input id={id} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />}</Field>
           {error && (

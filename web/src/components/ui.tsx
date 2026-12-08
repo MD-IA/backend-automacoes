@@ -5,10 +5,10 @@ import { cn } from '../lib/cn';
 // ───────── botões ─────────
 type Variant = 'primary' | 'secondary' | 'ghost' | 'danger';
 const VARIANT: Record<Variant, string> = {
-  primary: 'bg-accent text-accent-fg hover:bg-accent-hover shadow-sm',
+  primary: 'btn-gold font-semibold shadow-sm',
   secondary: 'bg-surface text-fg border border-border-strong hover:bg-hover shadow-sm',
   ghost: 'text-muted hover:bg-surface-2 hover:text-fg',
-  danger: 'bg-danger text-white hover:opacity-90 shadow-sm',
+  danger: 'bg-danger-solid text-white hover:opacity-90 shadow-sm',
 };
 export function Button({ variant = 'secondary', size = 'md', loading, icon, children, className, disabled, ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: Variant; size?: 'sm' | 'md'; loading?: boolean; icon?: ReactNode }) {
   return (
@@ -33,7 +33,7 @@ export function IconButton({ label, children, className, ...rest }: ButtonHTMLAt
 
 // ───────── superfícies ─────────
 export function Card({ children, className, pad = true }: { children: ReactNode; className?: string; pad?: boolean }) {
-  return <section className={cn('min-w-0 rounded-xl border bg-surface shadow-[var(--shadow)]', pad && 'p-4 sm:p-5', className)}>{children}</section>;
+  return <section className={cn('card-surface min-w-0 rounded-[14px] border shadow-[var(--shadow)]', pad && 'p-4 sm:p-5', className)}>{children}</section>;
 }
 
 export function PageHeader({ title, subtitle, actions }: { title: string; subtitle?: ReactNode; actions?: ReactNode }) {
@@ -41,7 +41,8 @@ export function PageHeader({ title, subtitle, actions }: { title: string; subtit
     <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0">
         <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">{title}</h1>
-        {subtitle && <p className="mt-0.5 text-sm text-muted">{subtitle}</p>}
+        <hr className="rule-gold mt-2" />
+        {subtitle && <p className="mt-2 text-sm text-muted">{subtitle}</p>}
       </div>
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </div>
@@ -51,14 +52,23 @@ export function PageHeader({ title, subtitle, actions }: { title: string; subtit
 export function SectionTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
   return (
     <div className="mb-3 flex items-center justify-between gap-2">
-      <h2 className="text-[13px] font-semibold tracking-wide text-muted uppercase">{children}</h2>
+      <h2 className="text-xs font-semibold tracking-[0.18em] text-eyebrow uppercase">{children}</h2>
       {right}
     </div>
   );
 }
 
+/** Motivo da marca: traço de ECG. Use uma vez por tela, como divisor de topo. */
+export function Ecg({ className }: { className?: string }) {
+  return (
+    <svg className={cn('ecg block w-full', className)} viewBox="0 0 1200 120" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+      <path d="M0 72H330l18 0 12-42 16 84 12-60 10 18h160l22 0 10-26 14 52 10-26 8 0h560" />
+    </svg>
+  );
+}
+
 // ───────── formulários ─────────
-const fieldBase = 'w-full rounded-lg border border-border-strong bg-surface px-3 text-sm text-fg placeholder:text-faint transition-colors focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:opacity-60';
+const fieldBase = 'w-full rounded-[10px] border border-border-strong bg-surface px-3 text-sm text-fg placeholder:text-faint transition-colors focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 disabled:opacity-60';
 export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputElement>) {
   return <input {...rest} className={cn(fieldBase, 'h-9', className)} />;
 }

@@ -2,30 +2,39 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  /* Identidade MD.IA (MD.IA/tokens.css): azul-marinho + dourado metálico. A marca é escura;
+     o tema claro abaixo é uma derivação sóbria, com o mesmo dourado como único acento de ação. */
   color-scheme: light;
-  --bg: #f4f5f8;
+  --bg: #f5f6f9;
   --surface: #ffffff;
-  --surface-2: #eff1f5;
-  --hover: #f6f7fa;
-  --border: #e1e4ea;
-  --border-strong: #cdd2db;
-  --fg: #151a21;
-  --muted: #566070;
-  --faint: #87909f;
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
-  --accent-soft: #edeeff;
-  --accent-fg: #ffffff;
-  --danger: #d92d20;
+  --surface-2: #eef0f5;
+  --hover: #f4f5f9;
+  --border: #e0e4ec;
+  --border-strong: #c9d0dc;
+  --fg: #0a1427;
+  --muted: #4d5a72;
+  --faint: #7d8aa3;
+  --accent: #8a6a1f;          /* dourado escuro: texto/ícone/foco legíveis sobre branco */
+  --accent-hover: #6f5416;
+  --accent-soft: #f7f0dd;
+  --accent-fg: #0a1427;
+  --danger: #c4302b;
+  --danger-solid: #c4302b;
   --danger-soft: #fdeceb;
-  --shadow: 0 1px 2px rgb(16 24 40 / 0.05), 0 1px 3px rgb(16 24 40 / 0.06);
-  --shadow-lg: 0 12px 32px rgb(16 24 40 / 0.18);
+  --eyebrow: #8a6a1f;
+  --ouro: linear-gradient(135deg, #F7E3A6 0%, #E2C27C 28%, #B8923F 55%, #D9B868 78%, #F3DC9E 100%);
+  --on-gold: #0a1427;
+  --fio: rgba(184, 146, 63, 0.45);
+  --card-bg: #ffffff;
+  --glow: rgba(79, 134, 232, 0.07);
+  --shadow: 0 1px 2px rgb(10 20 39 / 0.05), 0 2px 6px rgb(10 20 39 / 0.05);
+  --shadow-lg: 0 16px 40px rgb(10 20 39 / 0.2);
 
-  --st-ok-bg: #dcf4f0;  --st-ok-fg: #0a6459;  --st-ok-dot: #0d9488;
+  --st-ok-bg: #dcf4e6;  --st-ok-fg: #14683a;  --st-ok-dot: #2e9b62;
   --st-partial-bg: #fff3d1; --st-partial-fg: #86550a; --st-partial-dot: #d99100;
   --st-failed-bg: #fde8e7; --st-failed-fg: #a81b1b; --st-failed-dot: #c81e1e;
-  --st-running-bg: #e2eeff; --st-running-fg: #1453ad; --st-running-dot: #2f7de1;
-  --st-queued-bg: #e9eff7; --st-queued-fg: #43546d; --st-queued-dot: #7c8ea8;
+  --st-running-bg: #e2ecfd; --st-running-fg: #1b4fa8; --st-running-dot: #3b78e0;
+  --st-queued-bg: #e9eef6; --st-queued-fg: #3f506b; --st-queued-dot: #7c8ea8;
   --st-ignored-bg: #eceff3; --st-ignored-fg: #566070; --st-ignored-dot: #98a1ae;
   --st-cancelled-bg: #ebedf2; --st-cancelled-fg: #4b5563; --st-cancelled-dot: #6b7280;
   --st-interrupted-bg: #fdebdd; --st-interrupted-fg: #9a4100; --st-interrupted-dot: #ea7a1a;
@@ -33,32 +42,37 @@
 
 .dark {
   color-scheme: dark;
-  --bg: #0d1015;
-  --surface: #151a21;
-  --surface-2: #1b212a;
-  --hover: #19202a;
-  --border: #252c37;
-  --border-strong: #353f4e;
-  --fg: #e5e8ed;
-  --muted: #98a2b1;
-  --faint: #6a7585;
-  --accent: #8087ff;
-  --accent-hover: #9aa0ff;
-  --accent-soft: #1c2040;
-  --accent-fg: #0d1015;
-  --danger: #ff6b60;
-  --danger-soft: #3a1917;
-  --shadow: 0 1px 2px rgb(0 0 0 / 0.4);
-  --shadow-lg: 0 12px 32px rgb(0 0 0 / 0.55);
+  --bg: #0a1427;
+  --surface: #111d36;
+  --surface-2: #142544;
+  --hover: #17284b;
+  --border: #263858;
+  --border-strong: #35496f;   /* um passo acima de `line` (#263858) para campos e botões terem contorno visível */
+  --fg: #eef2f8;
+  --muted: #c3cddd;
+  --faint: #97a3ba;
+  --accent: #e2c27c;
+  --accent-hover: #f7e3a6;
+  --accent-soft: rgba(226, 194, 124, 0.1);
+  --accent-fg: #0a1427;
+  --danger: #f08c8c;
+  --danger-solid: #c93a3a;
+  --danger-soft: #2c1619;
+  --eyebrow: #e2c27c;
+  --fio: rgba(226, 194, 124, 0.32);
+  --card-bg: linear-gradient(180deg, #132142 0%, #0f1a33 100%);
+  --glow: rgba(79, 134, 232, 0.16);
+  --shadow: 0 12px 30px rgb(0 0 0 / 0.35);
+  --shadow-lg: 0 16px 44px rgb(0 0 0 / 0.6);
 
-  --st-ok-bg: #0f2f2b; --st-ok-fg: #5fd6c3; --st-ok-dot: #2bb39a;
-  --st-partial-bg: #3a2c0b; --st-partial-fg: #f3c75e; --st-partial-dot: #c98f17;
-  --st-failed-bg: #3d1720; --st-failed-fg: #ff93a1; --st-failed-dot: #e86a7a;
-  --st-running-bg: #11294a; --st-running-fg: #80b6ff; --st-running-dot: #4a95f5;
-  --st-queued-bg: #1d2736; --st-queued-fg: #a1b3cc; --st-queued-dot: #7c8ea8;
-  --st-ignored-bg: #20252d; --st-ignored-fg: #98a2b1; --st-ignored-dot: #6a7585;
-  --st-cancelled-bg: #22262d; --st-cancelled-fg: #9ca5b3; --st-cancelled-dot: #7b8493;
-  --st-interrupted-bg: #3a2210; --st-interrupted-fg: #ffb272; --st-interrupted-dot: #f08a35;
+  --st-ok-bg: #102a1e; --st-ok-fg: #5fc28c; --st-ok-dot: #5fc28c;
+  --st-partial-bg: #33270c; --st-partial-fg: #f3c75e; --st-partial-dot: #d9a21f;
+  --st-failed-bg: #2c1619; --st-failed-fg: #f08c8c; --st-failed-dot: #e57373;
+  --st-running-bg: #12294d; --st-running-fg: #8db4f2; --st-running-dot: #4f86e8;
+  --st-queued-bg: #1a2742; --st-queued-fg: #a9b8d1; --st-queued-dot: #7c8ea8;
+  --st-ignored-bg: #1a2338; --st-ignored-fg: #97a3ba; --st-ignored-dot: #6a7791;
+  --st-cancelled-bg: #1c2438; --st-cancelled-fg: #9ca9bf; --st-cancelled-dot: #7b869c;
+  --st-interrupted-bg: #33200f; --st-interrupted-fg: #ffb272; --st-interrupted-dot: #f08a35;
 }
 
 @theme inline {
@@ -76,15 +90,17 @@
   --color-accent-soft: var(--accent-soft);
   --color-accent-fg: var(--accent-fg);
   --color-danger: var(--danger);
+  --color-danger-solid: var(--danger-solid);
+  --color-eyebrow: var(--eyebrow);
   --color-danger-soft: var(--danger-soft);
-  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+  --font-sans: "Segoe UI", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }
 
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
-  background: var(--bg);
+  background: var(--bg) radial-gradient(1100px 520px at 50% -160px, var(--glow), transparent 60%) no-repeat;
   color: var(--fg);
   font-family: var(--font-sans);
   font-size: 14px;
@@ -94,10 +110,18 @@ body {
 * { border-color: var(--border); }
 ::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 button, [role="button"], select, summary { cursor: pointer; }
 button:disabled { cursor: not-allowed; }
+/* Botão principal: gradiente dourado + texto azul-marinho (a única ação de destaque por tela). */
+.btn-gold { background: var(--ouro); color: var(--on-gold); }
+.btn-gold:hover:not(:disabled) { filter: brightness(1.06); }
+.btn-gold:active:not(:disabled) { filter: brightness(.96); }
+.card-surface { background: var(--card-bg); }
+.rule-gold { width: 56px; height: 2px; background: var(--ouro); border: 0; }
+.ecg path { fill: none; stroke: var(--fio); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .tabular { font-variant-numeric: tabular-nums; }
-mark { background: color-mix(in srgb, #f5c542 45%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
+mark { background: color-mix(in srgb, #e2c27c 45%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
 
 @keyframes pulse-dot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.8); } }
 .pulse-dot { animation: pulse-dot 1.4s ease-in-out infinite; }
