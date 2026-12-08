@@ -1,0 +1,118 @@
+# Arquitetura — plataforma de automações
+
+Um servidor único (Node + SQLite) que roda **várias automações independentes**, com agendamento, webhooks de entrada,
+credenciais criptografadas e **logs pesquisáveis de 30 dias**. A plataforma não conhece nenhuma automação específica:
+"Sincronizar pacientes" é só a primeira pasta em `src/automations/`.
+
+```
+ Gatilhos                      PLATAFORMA (src/platform)                         Armazenamento
+ ───────────                   ──────────────────────────────────────────         ──────────────────
+ Painel  POST /webhook/*  ──►  Registro de automações (descobre as pastas)
+ CRM     POST /hooks/…    ──►  Fila de entrada DURÁVEL (grava antes de responder) ─► inbox
+ Agendador (cron+fuso)    ──►  Motor de execução                                     runs
+ ctl / (futura interface) ──►   • valida entrada (zod) e config da instância         run_events (+busca FTS)
+                                • concorrência por chave, limite global, timeout     run_items  (+busca FTS)
+                                • cancelar, desligar com graça, recuperar no boot    state      (não expira)
+                               Contexto (ctx) entregue a cada automação:             connections (AES-256-GCM)
+                                 log · step · http · item · progress · state         instances
+                                 connection · sleep · redact                         SQLite em /data (volume)
+ src/automations/<id>/index.ts  ◄─ plugam aqui:  sincronizar-pacientes · ping-http · (as próximas)
+ src/integrations/               clientes de sistemas externos, reutilizados pelas automações (prontuários, InfiniteCRM…)
+```
+
+## Três conceitos
+
+| Conceito | O que é | Onde vive |
+|---|---|---|
+| **Automação** | Código TypeScript com `defineAutomation({...})` | `src/automations/<id>/` |
+| **Instância** | Uma automação ligada a uma clínica/escopo: config, conexões, agendamento, ligada/desligada | banco (`instances`) |
+| **Conexão** | Credencial criptografada de um sistema externo (Feegow, InfiniteCRM…) | banco (`connections`) |
+
+Uma automação diz *o que faz* e *o que precisa*; a instância diz *para quem, quando e com quais credenciais*.
+
+## Contrato de uma automação
+
+```ts
+export default defineAutomation({
+  id: 'minha-automacao',            // estável; vira chave no banco
+  name: 'Nome para a interface',
+  version: '1.0.0',                 // suba ao mudar o comportamento (fica em cada execução)
+  input:  z.object({ ... }),        // valida QUALQUER gatilho (e vai gerar o formulário "Executar agora")
+  config: z.object({ ... }),        // valida a configuração de cada instância
+  secretInputs: ['api_token'],      // campos da entrada que são segredos (nunca vão ao banco/logs)
+  connections: { crm: { systems: ['infinitecrm'] } },       // credenciais por papel
+  scopeOf: (input, config) => input.conta_id,                // escopo (clínica) quando a instância não define
+  concurrency: { key: (i) => i.scope ?? 'x', onConflict: 'reject' | 'queue' },
+  timeoutMs: 3600_000,
+  triggers: {
+    schedule: true,                                           // aceita cron por instância
+    inbound: { idempotencyKey: (body) => body.messageId },    // webhook de entrada em /hooks/<instância>/<token>
+    webhooks: [{ path: 'meu-caminho', map: (body) => body }], // POST /webhook/<path> (segredo global), ex.: o Painel
+  },
+  async run(ctx) {
+    const crm = ctx.connection('crm');                        // { system, secrets: { token }, config }
+    await ctx.step('Buscar dados', async () => {
+      const r = await ctx.http.request({ url: '...' });       // CADA chamada fica registrada no log
+    });
+    ctx.item('id-123', 'ok' | 'failed' | 'skipped', { label: 'Maria', detail: '38999…', error: '…' }); // pesquisável
+    ctx.progress(feitos, total);
+    ctx.state.set('ultimo', agora);                           // memória que NÃO expira com os logs
+    return { status: 'ok' | 'partial' | 'ignored', summary: { enviados: 10 } };
+  },
+});
+```
+
+### O que a plataforma faz por você
+- **Logs automáticos**: linha do tempo (etapas e duração), todas as chamadas HTTP (método, host, status, tempo, tentativas, corpo da
+  requisição e da resposta **quando dá erro**), itens e resumo. `ctx.newHttp({ logSuccess: false })` para laços com milhares de chamadas.
+- **Censura de segredos**: campos `secretInputs`, segredos de Conexões lidas, e qualquer campo chamado `token`, `authorization`, `senha`,
+  `api_key`… somem de entrada, logs, resumo e URLs (`[censurado]`). Os dados de pacientes **aparecem completos** (decisão do projeto).
+- **Robustez**: validação antes de rodar, timeout que vale mesmo se a automação ignora o sinal, cancelamento, concorrência por chave,
+  limite global (`MAX_CONCURRENT_RUNS`), desligamento gracioso e recuperação após reinício.
+- **Resultado `ignored`**: use quando não havia nada a fazer (ex.: mensagem de quem não é paciente). Fica fora das listas por padrão.
+
+## Gatilhos
+
+| Gatilho | Como | Garantias |
+|---|---|---|
+| **Painel / avulso** | `POST /webhook/<caminho>` ou `/sync` com `x-webhook-secret` | 202 + `jobId`; 409 se já há execução da mesma chave; `GET /jobs/<id>` |
+| **Webhook de entrada** | `POST /hooks/<instância>/<token>` (o token é a senha) | grava no banco **antes** de responder 200/202; repetição (mesma `idempotencyKey`) é ignorada; falhou → tenta de novo (3×, espera crescente); instância desligada → 200 e fica registrado como ignorado |
+| **Agendamento** | cron de 5 campos + fuso, por instância | próximo horário gravado no banco; execuções perdidas com o servidor fora **não** são recuperadas em lote; se a anterior ainda roda, o disparo vira "ignorado" visível |
+| **Manual** | `ctl run` (e, depois, botão na interface) | |
+
+## Dados (SQLite, `DATA_DIR/app.db`, modo WAL)
+
+`connections` · `instances` · `runs` · `run_events` (+`events_fts`) · `run_items` (+`items_fts`) · `inbox` · `state`.
+A busca de texto ignora acentos e maiúsculas e entende telefone com máscara (`(38) 99956-6564` acha `38999566564`).
+**Retenção**: a cada 6 h apaga `runs`, `run_events`, `run_items` e `inbox` com mais de `RETENTION_DAYS` (30). `state` e
+`connections`/`instances` **nunca** expiram. Execuções em andamento nunca são apagadas.
+Migrações em `src/platform/migrations.ts` (nunca edite uma antiga; acrescente).
+
+## Segurança
+
+- Conexões: AES-256-GCM com chave derivada de `APP_SECRET_KEY` (perdeu a chave = perdeu as credenciais; guarde uma cópia).
+- Nada de token em texto claro no arquivo do banco, no WAL, nos eventos ou no stdout (testado).
+- `/hooks/*` autentica pelo token da instância (404 igual para instância inexistente ou token errado); as demais rotas pelo `WEBHOOK_SECRET`.
+- A interface web (fases seguintes) terá login com usuário e senha; hoje a administração é pela CLI `ctl`, dentro da VPS.
+
+## Limitações conhecidas (v1)
+
+- **Uma instância do servidor** (SQLite + trava em memória). Escalar para vários servidores exigiria Postgres.
+- Tudo roda **no mesmo processo**: uma automação que trave a CPU atrasa as demais (timeouts e cancelamento mitigam). Isolar por
+  processo é possível depois sem mudar o contrato.
+- **Deploy no meio de uma execução longa a interrompe** (vira `interrompido`; entradas de webhook voltam para a fila). Retomada a
+  partir de um ponto (`ctx.checkpoint`) está planejada.
+- `node:sqlite` é marcado como experimental no Node 22 (a API usada é pequena e isolada em `src/platform/db.ts`).
+
+## Como criar uma automação nova
+
+1. `src/automations/<id>/index.ts` com `defineAutomation` (use `ping-http` como modelo mínimo).
+2. Clientes de sistemas externos reutilizáveis em `src/integrations/` (não dentro da automação).
+3. Testes com a rede simulada (veja `test/sync-automation.test.ts` e `test/platform-engine.test.ts`).
+4. `docker compose up -d --build`; depois cadastre a instância com `ctl instance:add …` (ver `DEPLOY.md`).
+
+## Próximas fases
+
+2. API `/api` + login + interface web (execuções, detalhe com erros agrupados, busca global, conexões, instâncias).
+3. Painel, andamento ao vivo (SSE) e "Executar agora" com formulário gerado do `input`.
+4. Alertas de falha, retomada (`checkpoint`) e as automações: confirmação de consulta e mídia → prontuário.

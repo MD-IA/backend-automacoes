@@ -257,7 +257,7 @@ test('conexões: papel declarado, sistema validado, segredo censurado depois de 
     },
   });
   const { engine, runs, connections, instances } = setup([usa]);
-  connections.create({ id: 'crm-x', system: 'infinitecrm', name: 'CRM X', secrets: { token: 'pn_credencial_super_secreta' }, config: { baseUrl: 'https://crm.test' } });
+  connections.create({ id: 'crm-x', system: 'infinitecrm', name: 'CRM X', secrets: { token: 'credencial_sintetica_super_secreta' }, config: { baseUrl: 'https://crm.test' } });
   connections.create({ id: 'feegow-x', system: 'feegow', name: 'FG', secrets: { token: 'x' } });
   instances.create({ id: 'inst-ok', automationId: 'usa-conexao', name: 'ok', connections: { crm: 'crm-x' } });
   instances.create({ id: 'inst-errada', automationId: 'usa-conexao', name: 'errada', connections: { crm: 'feegow-x' } });
@@ -266,7 +266,7 @@ test('conexões: papel declarado, sistema validado, segredo censurado depois de 
   const ok = await engine.start({ automationId: 'usa-conexao', instanceId: 'inst-ok', trigger: 'manual' }).done;
   assert.equal(ok.status, 'ok');
   assert.deepEqual(ok.summary, { sistema: 'infinitecrm', base: 'https://crm.test' });
-  assert.ok(!JSON.stringify(runs.events(ok.id)).includes('pn_credencial_super_secreta'));
+  assert.ok(!JSON.stringify(runs.events(ok.id)).includes('credencial_sintetica_super_secreta'));
 
   const errada = await engine.start({ automationId: 'usa-conexao', instanceId: 'inst-errada', trigger: 'manual' }).done;
   assert.match(errada.error!, /aceita: infinitecrm/);

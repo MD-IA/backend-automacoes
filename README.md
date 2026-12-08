@@ -1,15 +1,26 @@
-# Sincronização de contatos: prontuários → InfiniteCRM
+# Plataforma de automações
+
+Servidor único que roda **várias automações independentes**, com agendamento, webhooks de entrada, credenciais criptografadas e
+**logs pesquisáveis de 30 dias** (SQLite). Veja **[ARQUITETURA.md](ARQUITETURA.md)** para o desenho, o contrato de uma automação
+e como criar novas. Administração hoje pela CLI `ctl` (ver [DEPLOY.md](DEPLOY.md)); a interface web é a próxima fase.
+
+Automações atuais: `sincronizar-pacientes` (abaixo) e `ping-http` (exemplo mínimo).
+
+## Automação: sincronizar pacientes (prontuários → InfiniteCRM)
 
 Substitui os workflows do n8n (`Exporta Contatos Feegow/Amplimed → InfiniteCRM`, `Sincronização de contatos All4Clinic`).
 Busca os pacientes na API do prontuário da clínica e faz **upsert** no InfiniteCRM com a etiqueta **Paciente**.
+O Painel continua chamando as **mesmas URLs com o mesmo corpo**; além disso, a automação pode rodar por **instância**
+(agendamento + Conexões guardadas), sem o Painel.
 
 ```
 Painel ──POST──► webhook ──► adapter do prontuário ──► normaliza ──► descarta inválidos ──► deduplica ──► CRM (upsert + tag)
                   (202)       (paginação própria)
 ```
 
-Cada prontuário é um *adapter* (`src/adapters/`) que sabe **paginar e normalizar** o seu formato. O restante
-(deduplicação, retry, pausa entre envios, relatório) é compartilhado em `src/sync.ts`.
+Cada prontuário é um *adapter* (`src/integrations/prontuarios/`) que sabe **paginar e normalizar** o seu formato. O restante
+(deduplicação, retry, pausa entre envios, relatório) é compartilhado em `src/automations/sincronizar-pacientes/pipeline.ts`.
+Cada execução grava a linha do tempo, todas as chamadas HTTP e **o resultado de cada paciente** (ok, falha ou descartado), tudo pesquisável.
 
 ## Como cada prontuário pagina (o ponto crítico)
 
@@ -92,7 +103,7 @@ Mantido igual: pausa de 2 s entre contatos, tudo é buscado **antes** de enviar,
 npm install
 cp .env.example .env   # ajuste; o servidor lê variáveis de ambiente (use `node --env-file=.env` ou o seu orquestrador)
 npm run dev            # servidor de webhook
-npm test               # 56 testes, sem rede
+npm test               # 101 testes, sem rede
 ```
 
 **Compatível com o Painel**: o corpo é o mesmo que ele já manda ao n8n. É só trocar a URL.
@@ -110,7 +121,7 @@ Aliases: `/webhook/importacao-fgw`, `/webhook/importacao-amplimed`, `/webhook/im
 ### Testar sem sincronizar a clínica inteira
 
 O **modo amostra** (`--sample=N`) busca em páginas pequenas e **para ao juntar N contatos válidos** — não varre a clínica.
-Mostra o que o prontuário devolveu, o que foi descartado e **o payload exato** que iria ao CRM (nome, telefone e CPF mascarados).
+Mostra o que o prontuário devolveu, o que foi descartado e **o payload exato** que iria ao CRM (mascarados na CLI; use `--reveal` para ver tudo).
 
 ```bash
 # 1) Só leitura: busca ~5 pacientes, mostra a prévia e NÃO toca no CRM  (comece por aqui)
@@ -135,7 +146,7 @@ Os tokens vão por variável de ambiente, nunca por argumento.
 - Código de saída `0` = OK; `1` = parcial/abortado.
 
 **Pelo webhook (na VPS, igual ao Painel)** — campos opcionais que o Painel não envia: `sample` (1–100) e `dry_run`.
-Com `dry_run` o `crm_api_token` nem é exigido. A prévia vem **sempre mascarada** em `GET /jobs/<jobId>` → `report.preview`.
+Com `dry_run` o `crm_api_token` nem é exigido. A prévia vem **sem máscara** em `GET /jobs/<jobId>` → `report.preview` (os logs da plataforma mostram os dados completos, por decisão do projeto).
 
 ```bash
 curl -X POST https://<seu-dominio>/sync -H 'x-webhook-secret: <segredo>' -H 'content-type: application/json' \
@@ -145,10 +156,9 @@ curl -X POST https://<seu-dominio>/sync -H 'x-webhook-secret: <segredo>' -H 'con
 ## Atenção operacional
 
 - **Precisa de processo persistente** (VPS/container). Com 2 s por contato, 2.000 pacientes ≈ 67 min e 5.000 ≈ 2,8 h:
-  não cabe em função serverless (Vercel/Edge Function) sem reescrever em etapas com estado externo. Jobs ficam em memória:
-  se o processo reiniciar, o Painel dispara de novo (o upsert é idempotente). Rode **uma única instância**.
-- **Logs não trazem nome, telefone nem CPF** — só id do paciente, contagens e status. A única exceção é um eventual eco
-  do CRM dentro da mensagem de erro (truncada em 120 caracteres).
+  não cabe em função serverless (Vercel/Edge Function) sem reescrever em etapas com estado externo. As execuções ficam gravadas no banco (volume `/data`): se o processo reiniciar, o que estava rodando vira `interrompido` e o Painel pode disparar de novo (o upsert é idempotente). Rode **uma única instância**.
+- **Os logs mostram os dados completos dos pacientes** (nome, telefone, CPF), por decisão do projeto, para facilitar achar erros.
+  Por isso: a interface exigirá login, o acesso à VPS deve ser restrito e tudo expira em 30 dias. **Tokens e senhas são sempre censurados.**
 - Os exports do n8n trazem **tokens e dados reais de pacientes** (`pinData`). Não versione (o `.gitignore` já bloqueia `*.n8n.json`).
 
 ## Deploy na VPS
@@ -159,6 +169,6 @@ Atualizar: `git pull && docker compose up -d --build` (o `SIGTERM` deixa o job p
 
 ## Adicionando um prontuário
 
-1. Crie `src/adapters/<nome>.ts` implementando `Adapter` (`fetchBatches` com a paginação dele, `normalize`, `dedupeKey`, `crmOptions`).
-2. Registre em `src/adapters/index.ts` (e em `ProntuarioId` em `src/types.ts`).
+1. Crie `src/integrations/prontuarios/<nome>.ts` implementando `Adapter` (`fetchBatches` com a paginação dele, `normalize`, `dedupeKey`, `crmOptions`).
+2. Registre em `src/integrations/prontuarios/index.ts` (e em `ProntuarioId` em `src/types.ts`).
 3. Escreva os testes de paginação em `test/adapters.test.ts` com respostas sintéticas.

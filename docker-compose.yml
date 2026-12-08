@@ -6,7 +6,10 @@ services:
     # Acessível só pela própria VPS (e pelo Caddy, na rede interna do compose)
     ports:
       - "127.0.0.1:3000:3000"
-    # O app para de enviar após o contato atual ao receber SIGTERM (até 25 s)
+    # Banco de dados da plataforma (sobrevive a atualizações e reinícios)
+    volumes:
+      - app_data:/data
+    # Ao receber SIGTERM o app termina o contato atual e marca o resto como "interrompido" (até 25 s)
     stop_grace_period: 30s
     logging:
       driver: json-file
@@ -30,5 +33,6 @@ services:
       - caddy_config:/config
 
 volumes:
+  app_data:
   caddy_data:
   caddy_config:

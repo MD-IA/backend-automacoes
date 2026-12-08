@@ -80,7 +80,7 @@ docker compose exec -e API_TOKEN sync-contatos node dist/cli.js --prontuario=fee
 ```
 
 Vai mostrar: quantas páginas/janelas foram lidas, os campos que a API devolveu, quantos pacientes foram descartados e por quê,
-uma prévia de 5 pacientes **com dados mascarados** e o JSON exato que seria enviado ao CRM. **Nada é enviado.**
+uma prévia de 5 pacientes (mascarados; acrescente `--reveal` para ver completos) e o JSON exato que seria enviado ao CRM. **Nada é enviado.**
 Me mande esse resultado (as contagens e os campos, sem dados de pacientes) se algo parecer estranho.
 
 ## 6) Testar enviando 5 pacientes de verdade
@@ -116,6 +116,84 @@ A resposta é `202` com um `jobId` (a sincronização roda em segundo plano). Pa
 ```bash
 curl -H "x-webhook-secret: SEU_SEGREDO" https://sync.seudominio.com.br/jobs/ID_DO_JOB
 ```
+
+## Plataforma de automações (banco, conexões, instâncias, logs)
+
+Além do Painel, o serviço agora é uma **plataforma de automações** (veja `ARQUITETURA.md`): guarda cada execução e seus logs
+por 30 dias, permite agendar e guardar credenciais criptografadas. Os dados ficam no **volume `app_data`** (`/data`), que sobrevive
+a atualizações. O `setup.sh` gera a `APP_SECRET_KEY` (chave que criptografa as credenciais): **copie-a do `.env` para um lugar seguro**.
+
+Enquanto a interface web não existe, você administra por um comando dentro da VPS (na pasta do projeto). Dica: crie um atalho.
+
+```bash
+alias ctl='docker compose exec -it sync-contatos node dist/ctl.js'
+```
+
+Ver as automações e o que cada uma aceita:
+
+```bash
+ctl automations
+```
+
+**Exemplo: sincronizar uma clínica Feegow todo dia às 6h, sem depender do Painel.** Cadastre as credenciais (o valor é pedido sem
+aparecer na tela e fica criptografado):
+
+```bash
+ctl connection:add --id=feegow-clinica-x --system=feegow --name="Feegow Clínica X" --keys=token
+```
+
+```bash
+ctl connection:add --id=crm-clinica-x --system=infinitecrm --name="CRM Clínica X" --keys=token
+```
+
+Crie a instância (automação + clínica + credenciais + horário) e ligue:
+
+```bash
+ctl instance:add --id=sync-clinica-x --automation=sincronizar-pacientes --name="Clínica X" --scope=clinica-x --connect=prontuario=feegow-clinica-x,crm=crm-clinica-x --cron="0 6 * * *"
+```
+
+```bash
+ctl instance:enable --id=sync-clinica-x
+```
+
+Testar agora, só com 5 pacientes e sem enviar nada ao CRM:
+
+```bash
+ctl run --instance=sync-clinica-x --input='{"sample":5,"dry_run":true}'
+```
+
+**Investigar erros** (guardado por 30 dias):
+
+```bash
+ctl runs --status=failed
+```
+
+```bash
+ctl run:show --id=ID_DA_EXECUCAO --events
+```
+
+```bash
+ctl run:show --id=ID_DA_EXECUCAO --items=failed
+```
+
+Buscar um paciente (nome, telefone ou CPF) em todas as execuções, ou um texto de erro:
+
+```bash
+ctl logs:search "João da Silva" --items
+```
+
+```bash
+ctl logs:search "telefone inválido"
+```
+
+Backup do banco (contém as credenciais **criptografadas**; guarde junto a `APP_SECRET_KEY`):
+
+```bash
+bash deploy/backup.sh
+```
+
+**O que acontece quando você atualiza ou reinicia:** o que estava rodando é marcado `interrompido` (aparece em `ctl runs`), webhooks de
+entrada recebidos voltam para a fila e são processados, e os agendamentos continuam. Evite atualizar no meio de uma sincronização longa.
 
 ## Dia a dia
 

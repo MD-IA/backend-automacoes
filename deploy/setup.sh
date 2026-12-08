@@ -31,6 +31,10 @@ if ! grep -qE '^WEBHOOK_SECRET=.+' .env; then
   set_env WEBHOOK_SECRET "$(openssl rand -hex 32)"
   echo "Segredo do webhook gerado."
 fi
+if ! grep -qE '^APP_SECRET_KEY=.+' .env; then
+  set_env APP_SECRET_KEY "$(openssl rand -hex 32)"
+  echo "Chave mestra das Conexões gerada (APP_SECRET_KEY)."
+fi
 chmod 600 .env
 
 say "3/5  HTTPS"
@@ -76,5 +80,6 @@ if [ "$HTTPS" = 1 ]; then
 fi
 echo "Segredo do webhook (header x-webhook-secret): $SECRET"
 echo "  -> guarde num lugar seguro; fica também em $(pwd)/.env"
+echo "ATENÇÃO: copie também a APP_SECRET_KEY do .env para um lugar seguro. Sem ela, as Conexões salvas no banco não podem ser lidas."
 echo
-echo "Próximo passo: faça o teste com poucos pacientes (DEPLOY.md, passo 5)."
+echo "Próximo passo: faça o teste com poucos pacientes (DEPLOY.md, passo 5). Depois, veja a seção \"Plataforma de automações\" do DEPLOY.md."

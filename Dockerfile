@@ -7,11 +7,15 @@ COPY src ./src
 RUN npm run build
 
 FROM node:22-alpine
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    DATA_DIR=/data \
+    NODE_OPTIONS=--disable-warning=ExperimentalWarning
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
+# Banco SQLite da plataforma (execuções, logs, conexões criptografadas): fica no volume /data
+RUN mkdir -p /data && chown node:node /data
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \

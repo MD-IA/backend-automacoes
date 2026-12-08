@@ -2,10 +2,10 @@
   "name": "sincronizacao-de-contatos-crm",
   "version": "0.1.0",
   "private": true,
-  "description": "Sincroniza pacientes de prontuários (Feegow, Amplimed, All4Clinic) para o InfiniteCRM",
+  "description": "Plataforma de automações (agendamento, webhooks, logs pesquisáveis de 30 dias). Primeira automação: sincronizar pacientes de prontuários para o InfiniteCRM",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "scripts": {
     "dev": "tsx src/index.ts",
@@ -13,7 +13,8 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "sync": "tsx src/cli.ts",
-    "test": "CRM_DELAY_MS=0 tsx --test test/*.test.ts"
+    "test": "CRM_DELAY_MS=0 tsx --test test/*.test.ts",
+    "ctl": "tsx src/ctl.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
