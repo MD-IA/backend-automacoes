@@ -224,3 +224,38 @@ test('banco em arquivo: reabre com os dados e não reaplica migrações', async 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('rotação da chave mestra: lê com a antiga, re-cifra com a nova, e AAD impede trocar segredo de linha', async () => {
+  const { Keyring } = await import('../src/platform/crypto.js');
+  const db = new DB(':memory:');
+  const old = Keyring.fromSecrets('chave-antiga-bem-comprida-123456');
+  new ConnectionsStore(db, old).create({ id: 'ca', system: 's', name: 'A', secrets: { token: 'TOKEN-A' } });
+  new ConnectionsStore(db, old).create({ id: 'cb', system: 's', name: 'B', secrets: { token: 'TOKEN-B' } });
+
+  const ring = Keyring.fromSecrets('chave-nova-bem-comprida-1234567890', ['chave-antiga-bem-comprida-123456']);
+  const conns = new ConnectionsStore(db, ring);
+  assert.equal(conns.get('ca')!.secrets.token, 'TOKEN-A', 'lê com a antiga');
+  assert.equal(conns.pendingRotation(), 2);
+  assert.equal(conns.rotate(), 2);
+  assert.equal(conns.pendingRotation(), 0);
+  const onlyNew = new ConnectionsStore(db, Keyring.fromSecrets('chave-nova-bem-comprida-1234567890'));
+  assert.equal(onlyNew.get('cb')!.secrets.token, 'TOKEN-B', 'depois da rotação, a antiga não é mais necessária');
+
+  // Copiar o blob cifrado de "a" para "b" (mesma chave) é detectado: o segredo está amarrado ao id
+  db.run('UPDATE connections SET secrets_enc = (SELECT secrets_enc FROM connections WHERE id = ?) WHERE id = ?', 'ca', 'cb');
+  assert.throws(() => onlyNew.get('cb'));
+  db.close();
+});
+
+test('trava no banco: duas instâncias do motor (servidor + ctl) não rodam a mesma chave; dono morto libera', () => {
+  const { runs } = mk();
+  const alive = new Set(['srv']);
+  const isAlive = (owner: string | null) => !!owner && alive.has(owner);
+  const base = { automationId: 'x', trigger: 'manual' as const, concurrencyKey: 'k1' };
+  assert.equal(runs.createExclusive({ ...base, id: 'r1', owner: 'srv' }, isAlive).conflictWith, undefined);
+  assert.equal(runs.createExclusive({ ...base, id: 'r2', owner: 'ctl' }, isAlive).conflictWith, 'r1');
+  assert.equal(runs.createExclusive({ ...base, id: 'r3', owner: 'ctl', concurrencyKey: 'k2' }, isAlive).conflictWith, undefined, 'outra chave passa');
+  alive.delete('srv'); // o servidor morreu sem terminar r1
+  assert.equal(runs.createExclusive({ ...base, id: 'r4', owner: 'ctl' }, isAlive).conflictWith, undefined);
+  assert.equal(runs.get('r1')!.status, 'interrupted');
+});
