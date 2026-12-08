@@ -11,13 +11,16 @@ import type { Adapter, FetchContext, NormalizeResult, RawBatch } from '../../typ
  *    vir em duas janelas -> a deduplicação é obrigatória.
  *  - Quem não teve atualização nesses ~12 anos nunca é importado (limitação herdada do workflow).
  *  - Falha em uma janela não derruba as demais (como no workflow), mas é registrada no relatório.
- *  - Auth: header x-authorization (valor completo, ex.: "Basic ...") + identifier fixo.
+ *  - Auth: header x-authorization (valor completo, ex.: "Basic ...") + header identifier, que cada conta
+ *    informa no painel (amplimed_identifier); sem ele vale o do workflow antigo, "integracao-conex".
  */
 export const AMPLIMED_WINDOW_DAYS = 89;
 export const AMPLIMED_WINDOWS = 51;
 const TIMEZONE = 'America/Sao_Paulo';
 
-export function amplimedAdapter(baseUrl: string, now: () => Date = () => new Date()): Adapter {
+export const AMPLIMED_DEFAULT_IDENTIFIER = 'integracao-conex';
+
+export function amplimedAdapter(baseUrl: string, now: () => Date = () => new Date(), identifier: string = AMPLIMED_DEFAULT_IDENTIFIER): Adapter {
   return {
     id: 'amplimed',
     label: 'Amplimed',
@@ -35,7 +38,7 @@ export function amplimedAdapter(baseUrl: string, now: () => Date = () => new Dat
           const res = await ctx.http.request({
             url: `${baseUrl}/pacientes/integration/pattient`,
             query: { dataAtualizacaoInicial: inicial, dataAtualizacaoFinal: final },
-            headers: { identifier: 'integracao-conex', 'x-authorization': ctx.token },
+            headers: { identifier, 'x-authorization': ctx.token },
             timeoutMs: 120_000,
             signal: ctx.signal,
           });

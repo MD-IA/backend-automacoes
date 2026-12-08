@@ -28,3 +28,40 @@ export async function collect(gen: AsyncGenerator<RawBatch>): Promise<RawBatch[]
 /** Gera N pacientes sintéticos do Feegow. */
 export const feegowPatients = (n: number, from = 1) =>
   Array.from({ length: n }, (_, i) => ({ patient_id: from + i, nome: `Paciente ${from + i}`, celular: '(11) 90000-0000', sexo_id: 1, nascimento: '1990-05-10' }));
+
+import type { ContaConfig, ContaSource, PainelUser, UserVerifier } from '../src/integrations/painel.js';
+
+/** Supabase do painel simulado: contas em memória e logins aceitos por token. */
+export class FakePainel implements ContaSource, UserVerifier {
+  contas = new Map<string, Partial<ContaConfig>>();
+  users = new Map<string, PainelUser>([['token-bom', { id: 'u1', email: 'admin@teste.com' }]]);
+  calls: Array<{ contaId: string; automationId?: string }> = [];
+  fail?: Error;
+
+  conta(contaId: string, c: Partial<ContaConfig>): this {
+    this.contas.set(contaId, c);
+    return this;
+  }
+
+  async getConta(contaId: string, automationId?: string): Promise<ContaConfig | null> {
+    this.calls.push({ contaId, automationId });
+    if (this.fail) throw this.fail;
+    const c = this.contas.get(contaId);
+    if (!c) return null;
+    return {
+      contaId,
+      prontuario: null,
+      apiToken: null,
+      crmToken: null,
+      amplimedIdentifier: null,
+      activeAutomations: automationId ? [automationId] : [],
+      variables: {},
+      automation: automationId ? { id: automationId, name: 'Automação do painel' } : null,
+      ...c,
+    };
+  }
+
+  async verifyUser(token: string): Promise<PainelUser | null> {
+    return this.users.get(token) ?? null;
+  }
+}

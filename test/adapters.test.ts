@@ -153,7 +153,7 @@ test('All4Clinic: normalização (telefone cai para whatsapp, gênero, data)', (
 
 // ---------- AsaSaúde ----------
 import { ASASAUDE_WINDOW_DAYS, asasaudeAdapter } from '../src/integrations/prontuarios/asasaude.js';
-import { isProntuarioId, LEGACY_WEBHOOK_PATHS } from '../src/integrations/prontuarios/index.js';
+import { getAdapter, isProntuarioId } from '../src/integrations/prontuarios/index.js';
 
 test('AsaSaúde: POST com query (sem corpo), Authorization cru, janelas de 7 dias consecutivas à frente', async () => {
   const http = new FakeHttp(() => ok({ agendamentos: [] }));
@@ -215,9 +215,19 @@ test('AsaSaúde: mesmo paciente em dois agendamentos (CPF válido ou nome+telefo
   assert.equal(k({ paciente: 'Bia', telefone1: '(38) 90000-0003', cpf: '' }), k({ paciente: 'BIA', telefone1: '38900000003' }));
 });
 
-test('registro: asasaude é um prontuário válido e tem alias de webhook', () => {
+test('registro: asasaude é um prontuário válido; medx não', () => {
   assert.ok(isProntuarioId('asasaude'));
-  assert.equal(LEGACY_WEBHOOK_PATHS['importacao-asasaude'], 'asasaude');
+  assert.ok(!isProntuarioId('medx'));
+});
+
+test('Amplimed: identifier da conta substitui o padrão; vazio volta ao padrão', async () => {
+  for (const [id, esperado] of [['integracao-clinica-x', 'integracao-clinica-x'], ['  ', 'integracao-conex'], [null, 'integracao-conex']] as const) {
+    const http = new FakeHttp(() => ok([]));
+    const a = getAdapter('amplimed', { amplimedIdentifier: id });
+    const gen = a.fetchBatches(ctx(http));
+    await gen.next();
+    assert.equal(http.calls[0]!.headers?.identifier, esperado);
+  }
 });
 
 test('AsaSaúde: período configurável (lookback + lookahead) em janelas de 7 dias, sem passar do fim', async () => {

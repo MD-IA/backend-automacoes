@@ -1,86 +1,61 @@
 import type { z } from 'zod';
+import type { ContaConfig } from '../integrations/painel.js';
 import type { HttpClient } from '../types.js';
-import type { ConnectionFull, ItemStatus, TriggerType } from './stores.js';
+import type { ItemStatus, TriggerType } from './stores.js';
 
 /**
  * CONTRATO DE UMA AUTOMAÇÃO.
  * Cada automação é uma pasta em src/automations/<id>/ com um index.ts que exporta `defineAutomation({...})`
- * como default. A plataforma descobre sozinha; nenhuma tela ou tabela conhece automações específicas.
+ * como default. A plataforma descobre sozinha.
+ *
+ * Quem decide O QUÊ roda, PARA QUEM e QUANDO é o painel (Supabase): ele chama POST /webhook/<caminho>
+ * com { conta_id, automation_id }. A automação lê o resto (prontuário, tokens, variáveis) com `ctx.conta()`.
  */
 
-export interface ConnectionRequirement {
-  /** Sistemas aceitos para este papel (ex.: ['feegow', 'amplimed']). */
-  systems: string[];
-  optional?: boolean;
-  description?: string;
-}
-
 export interface RunResult {
-  /** Padrão 'ok'. Use 'ignored' quando não havia nada a fazer (ex.: mensagem de quem não é paciente). */
+  /** Padrão 'ok'. Use 'ignored' quando não havia nada a fazer (ex.: automação desativada para a conta). */
   status?: 'ok' | 'partial' | 'ignored';
   /** Vira os cartões de resumo da execução. */
   summary?: Record<string, unknown>;
 }
 
-export interface ConcurrencyInfo<I, C> {
-  input: I;
-  config: C;
-  instanceId?: string;
-  scope?: string;
-}
-
-/** Rota POST /webhook/<path>, protegida pelo WEBHOOK_SECRET global (ex.: o Painel). */
+/** Rota POST /webhook/<path>, protegida pelo WEBHOOK_SECRET (é o endereço cadastrado no painel). */
 export interface WebhookRoute {
   path: string;
   /** Ajusta o corpo recebido antes de validar. Lance ValidationError para responder 400. */
   map?: (body: Record<string, unknown>) => unknown;
 }
 
-export interface AutomationDef<I = any, C = any> {
-  /** Estável e único (vira URL e chave no banco). Ex.: 'sincronizar-pacientes'. */
+export interface AutomationDef<I = any> {
+  /** Estável e único (vira chave no banco). Ex.: 'sincronizar-pacientes'. */
   id: string;
   name: string;
   description?: string;
   /** Suba ao mudar o comportamento; fica registrado em cada execução. */
   version: string;
-  /** Valida a entrada de qualquer gatilho (e gera o formulário "Executar agora" na interface). */
+  /** Valida o corpo do webhook (depois do `map` da rota). Campos desconhecidos são descartados. */
   input?: z.ZodType<I>;
-  /** Valida a configuração de cada instância (ex.: horário, mensagem, opções). */
-  config?: z.ZodType<C>;
   /** Campos da entrada que são segredos: nunca vão ao banco nem aos logs. */
   secretInputs?: string[];
-  /** Credenciais necessárias, por papel. A instância liga cada papel a uma Conexão cadastrada. */
-  connections?: Record<string, ConnectionRequirement>;
-  /** Escopo da execução (ex.: clínica) quando a instância não define um. */
-  scopeOf?: (input: I, config: C) => string | undefined;
+  /** Conta (conta_id do painel) da execução: vira o "escopo" usado nos filtros e na concorrência. */
+  scopeOf?: (input: I) => string | undefined;
   /** Impede execuções simultâneas com a mesma chave. 'reject' = recusa (409); 'queue' = espera a anterior. */
-  concurrency?: { key: (i: ConcurrencyInfo<I, C>) => string; onConflict?: 'reject' | 'queue' };
+  concurrency?: { key: (i: { input: I; scope?: string }) => string; onConflict?: 'reject' | 'queue' };
   timeoutMs?: number;
-  triggers?: {
-    /** Pode ter agendamento (cron) por instância. */
-    schedule?: boolean;
-    /** Recebe webhooks de sistemas externos em /hooks/<instância>/<token> (fila durável, com retry). */
-    inbound?: {
-      /** Chave que identifica a mesma entrega repetida (ex.: id da mensagem). */
-      idempotencyKey?: (body: unknown) => string | undefined;
-      maxAttempts?: number;
-      retryDelayMs?: number;
-    };
-    webhooks?: WebhookRoute[];
-  };
-  run(ctx: RunContext<I, C>): Promise<RunResult | void>;
+  /** Endereços que o painel chama (obrigatório: sem ao menos um, a plataforma recusa a automação). */
+  webhooks?: WebhookRoute[];
+  run(ctx: RunContext<I>): Promise<RunResult | void>;
 }
 
 export type Level = 'debug' | 'info' | 'warn' | 'error';
 
-export interface RunContext<I = any, C = any> {
+export interface RunContext<I = any> {
   readonly runId: string;
   readonly automationId: string;
-  readonly instanceId?: string;
+  /** conta_id do painel. */
   readonly scope?: string;
   readonly trigger: TriggerType;
   readonly input: I;
-  readonly config: C;
   /** Dispara em cancelamento, timeout ou desligamento do servidor. Passe adiante (ex.: para o HTTP). */
   readonly signal: AbortSignal;
   readonly log: Record<Level, (message: string, data?: unknown) => void>;
@@ -93,16 +68,18 @@ export interface RunContext<I = any, C = any> {
   /** Resultado de uma unidade processada (paciente, mensagem, agendamento…). Fica pesquisável. */
   item(key: string, status: ItemStatus, info?: { label?: string; detail?: string; error?: string }): void;
   progress(done: number, total?: number, note?: string): void;
-  /** Memória persistente desta instância (não expira com os logs). */
+  /** Memória persistente desta automação para esta conta (não expira com os logs). */
   readonly state: {
     get<T = unknown>(key: string): T | undefined;
     set(key: string, value: unknown): void;
     delete(key: string): void;
     keys(prefix?: string): string[];
   };
-  /** Credenciais da Conexão ligada a este papel. Lança erro se não houver. */
-  connection(role: string): ConnectionFull;
-  tryConnection(role: string): ConnectionFull | undefined;
+  /**
+   * Configuração da conta no painel (prontuário, tokens do Vault, variáveis). Os tokens já ficam censurados
+   * nos logs. Informe o `automation_id` do painel para receber as variáveis dele. Lança erro se a conta não existir.
+   */
+  conta(painelAutomationId?: string): Promise<ContaConfig>;
   sleep(ms: number): Promise<void>;
   /** Registra um segredo obtido em tempo de execução para ser censurado dos logs. */
   redact(secret: string): void;
@@ -115,6 +92,6 @@ export class ValidationError extends Error {
   }
 }
 
-export function defineAutomation<I, C>(def: AutomationDef<I, C>): AutomationDef<I, C> {
+export function defineAutomation<I>(def: AutomationDef<I>): AutomationDef<I> {
   return def;
 }

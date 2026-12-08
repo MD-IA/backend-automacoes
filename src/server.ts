@@ -3,19 +3,21 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleApi } from './api.js';
-import { LoginLimiter } from './platform/auth.js';
 import { ConflictError, ValidationError } from './platform/engine.js';
 import type { Platform } from './platform/platform.js';
-import type { RunRow } from './platform/stores.js';
+import type { RunRow, TriggerType } from './platform/stores.js';
 import { HttpFail, readJson, safeEqual, send } from './server-util.js';
 
 export interface AppOptions {
   platform: Platform;
-  /** Protege /webhook/*, /sync e /jobs/*. Se vazio, essas rotas ficam abertas (não recomendado fora de rede privada). */
+  /** Protege /webhook/* e /jobs/* (header x-webhook-secret). Se vazio, essas rotas ficam abertas (não recomendado). */
   webhookSecret: string;
-  /** Pasta da interface compilada (padrão: dist/web ao lado do servidor). */
+  /** Pasta do painel compilado (padrão: dist/painel ao lado do servidor). */
   webDir?: string;
-  limiter?: LoginLimiter;
+  /** Supabase do painel: liberado no CSP para o navegador fazer login e ler as tabelas. */
+  painelSupabaseUrl?: string;
+  /** Origens extras (painel hospedado em outro domínio) que podem chamar /api. */
+  allowedOrigins?: string[];
 }
 
 const MIME: Record<string, string> = {
@@ -31,35 +33,53 @@ const MIME: Record<string, string> = {
   '.map': 'application/json',
 };
 
-const SECURITY_HEADERS: Record<string, string> = {
-  'x-content-type-options': 'nosniff',
-  'x-frame-options': 'DENY',
-  'referrer-policy': 'same-origin',
-  'cross-origin-opener-policy': 'same-origin',
-  'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-};
+function securityHeaders(supabaseUrl?: string): Record<string, string> {
+  let supa = '';
+  try {
+    if (supabaseUrl) {
+      const u = new URL(supabaseUrl);
+      supa = ` ${u.origin} wss://${u.host}`;
+    }
+  } catch {
+    /* URL inválida: o painel não vai conseguir falar com o Supabase, mas o hub segue no ar */
+  }
+  return {
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'same-origin',
+    'cross-origin-opener-policy': 'same-origin',
+    'content-security-policy': `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'${supa}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+  };
+}
 
 function defaultWebDir(): string | undefined {
-  const candidates = [fileURLToPath(new URL('./web', import.meta.url)), resolve('dist/web')];
+  const candidates = [fileURLToPath(new URL('./painel', import.meta.url)), resolve('dist/painel')];
   return candidates.find((d) => existsSync(join(d, 'index.html')));
+}
+
+/** De onde veio o disparo: o painel manda `origem` ("manual" no botão Executar, "agendamento" no cron). */
+function triggerOf(body: Record<string, unknown>): TriggerType {
+  const o = String(body.origem ?? body.trigger ?? '').toLowerCase();
+  if (o === 'manual') return 'manual';
+  if (['agendamento', 'agendado', 'schedule', 'cron'].includes(o)) return 'schedule';
+  return 'webhook';
 }
 
 /**
  * Rotas:
  *  GET  /health
- *  /api/*                                 -> API da interface (login por cookie de sessão + CSRF)
- *  POST /webhook/<caminho> e POST /sync   -> gatilhos "avulsos" declarados pelas automações (ex.: o Painel). Header x-webhook-secret.
- *  GET  /jobs/<id>                        -> status/resultado de uma execução (formato compatível com o Painel). Header x-webhook-secret.
- *  POST /hooks/<instância>/<token>        -> webhooks de entrada de sistemas externos (ex.: CRM). O token da instância é a autenticação.
- *  GET  /*                                -> interface web (arquivos estáticos, com fallback para index.html)
+ *  POST /webhook/<caminho>  -> o painel (Supabase) manda executar uma automação para uma conta. Header x-webhook-secret.
+ *  GET  /jobs/<id>          -> status/resultado de uma execução. Header x-webhook-secret.
+ *  /api/*                   -> API do painel (logs das execuções), autenticada pelo login do Supabase do painel.
+ *  GET  /*                  -> o painel (arquivos estáticos, com fallback para index.html)
  */
 export function createApp(opts: AppOptions): Server {
   const webDir = opts.webDir ?? defaultWebDir();
-  const limiter = opts.limiter ?? new LoginLimiter();
+  const headers = securityHeaders(opts.painelSupabaseUrl);
   return createServer(async (req, res) => {
-    for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
+    for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
     try {
-      await handle(req, res, { ...opts, webDir, limiter });
+      await handle(req, res, { ...opts, webDir });
     } catch (e) {
       if (e instanceof HttpFail) return send(res, e.status, { error: e.message, ...(e.extra ?? {}) });
       console.error(JSON.stringify({ level: 'error', msg: 'erro não tratado no servidor', erro: e instanceof Error ? e.message : String(e) }));
@@ -68,42 +88,48 @@ export function createApp(opts: AppOptions): Server {
   });
 }
 
-async function handle(req: IncomingMessage, res: ServerResponse, o: AppOptions & { limiter: LoginLimiter }) {
+async function handle(req: IncomingMessage, res: ServerResponse, o: AppOptions) {
   const { platform, webhookSecret } = o;
   const url = new URL(req.url ?? '/', 'http://localhost');
   const path = url.pathname.replace(/\/+$/, '') || '/';
 
-  if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true, automacoes: platform.registry.list().length });
+  if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true, automacoes: platform.registry.list().length, painel: !!platform.painel });
 
-  if (path === '/api' || path.startsWith('/api/')) return handleApi(req, res, url, { platform, limiter: o.limiter });
+  if (path === '/api' || path.startsWith('/api/')) {
+    const origin = String(req.headers.origin ?? '');
+    if (origin && o.allowedOrigins?.includes(origin.replace(/\/+$/, ''))) {
+      res.setHeader('access-control-allow-origin', origin);
+      res.setHeader('vary', 'Origin');
+      res.setHeader('access-control-allow-headers', 'authorization, content-type');
+      res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+      res.setHeader('access-control-max-age', '600');
+    }
+    if (req.method === 'OPTIONS') return void res.writeHead(204).end();
+    return handleApi(req, res, url, { platform });
+  }
 
-  // ── webhooks de entrada: autenticados pelo token da própria instância ──
-  const hook = /^\/hooks\/([^/]+)\/([^/]+)$/.exec(path);
-  if (hook && req.method === 'POST') return inbound(req, res, platform, decodeURIComponent(hook[1]!), decodeURIComponent(hook[2]!));
-
-  // ── gatilhos avulsos e /jobs: segredo global ──
-  const isLegacy = path === '/sync' || path.startsWith('/webhook/') || path.startsWith('/jobs/');
-  if (isLegacy) {
+  // ── chamadas do painel (Supabase): segredo compartilhado ──
+  if (path.startsWith('/webhook/') || path === '/sync' || path.startsWith('/jobs/')) {
     if (webhookSecret && !safeEqual(String(req.headers['x-webhook-secret'] ?? ''), webhookSecret)) throw new HttpFail(401, 'Não autorizado');
 
     if (req.method === 'GET' && path.startsWith('/jobs/')) {
       const run = platform.runs.get(path.slice('/jobs/'.length));
-      return run ? send(res, 200, legacyJob(run)) : send(res, 404, { error: 'Job não encontrado' });
+      return run ? send(res, 200, jobView(run)) : send(res, 404, { error: 'Job não encontrado' });
     }
 
-    if (req.method === 'POST') {
+    if (req.method === 'POST' && !path.startsWith('/jobs/')) {
       const routePath = path === '/sync' ? 'sync' : path.slice('/webhook/'.length);
       const found = platform.registry.webhookRoute(routePath);
       if (!found) throw new HttpFail(404, 'Webhook desconhecido');
       const body = await readJson(req);
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpFail(400, 'Corpo precisa ser um JSON objeto');
+      const b = body as Record<string, unknown>;
       try {
-        const input = found.route.map ? found.route.map(body as Record<string, unknown>) : body;
-        const { run } = platform.engine.start({ automationId: found.def.id, trigger: 'webhook', input });
-        const prontuario = (run.input as { prontuario?: string } | null)?.prontuario;
-        return send(res, 202, { jobId: run.id, runId: run.id, status: 'running', automation: found.def.id, ...(prontuario ? { prontuario } : {}) });
+        const input = found.route.map ? found.route.map(b) : b;
+        const { run } = platform.engine.start({ automationId: found.def.id, trigger: triggerOf(b), input });
+        return send(res, 202, { jobId: run.id, runId: run.id, status: 'running', automation: found.def.id, contaId: run.scope ?? undefined });
       } catch (e) {
-        if (e instanceof ConflictError) return send(res, 409, { error: e.message, jobId: e.runId });
+        if (e instanceof ConflictError) return send(res, 409, { error: 'Já existe uma execução desta automação em andamento para esta conta', jobId: e.runId });
         if (e instanceof ValidationError) throw new HttpFail(400, e.message);
         throw e;
       }
@@ -111,7 +137,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, o: AppOptions &
     throw new HttpFail(404, 'Rota não encontrada');
   }
 
-  // ── interface web ──
+  // ── painel ──
   if ((req.method === 'GET' || req.method === 'HEAD') && o.webDir) return serveStatic(o.webDir, path, req, res);
 
   throw new HttpFail(404, 'Rota não encontrada');
@@ -142,44 +168,16 @@ function serveStatic(webDir: string, urlPath: string, req: IncomingMessage, res:
   createReadStream(file).pipe(res);
 }
 
-async function inbound(req: IncomingMessage, res: ServerResponse, platform: Platform, instanceId: string, token: string) {
-  const inst = platform.instances.get(instanceId);
-  // compara sempre (mesmo sem instância) e responde 404 igual: não revela quais instâncias existem
-  const tokenOk = safeEqual(token, inst?.webhookToken ?? 'x'.repeat(48));
-  const def = inst && platform.registry.get(inst.automationId);
-  if (!inst || !tokenOk || !def?.triggers?.inbound) throw new HttpFail(404, 'Webhook desconhecido');
-
-  const body = await readJson(req);
-  if (body === null || typeof body !== 'object') throw new HttpFail(400, 'Corpo precisa ser JSON (objeto ou lista)');
-
-  // Instância desligada: guarda para você ver que chegou, e responde 200 para o remetente não ficar reenviando.
-  if (!inst.enabled) {
-    const r = platform.inbox.enqueue({ instanceId, payload: body, status: 'ignored', reason: 'Instância desligada' });
-    return send(res, 200, { status: 'ignored', reason: 'instance_disabled', inboxId: r.id });
-  }
-
-  let key: string | undefined;
-  try {
-    key = def.triggers.inbound.idempotencyKey?.(body);
-  } catch {
-    key = undefined; // payload fora do formato esperado: a validação da automação vai registrar o erro
-  }
-  const r = platform.inbox.enqueue({ instanceId, idempotencyKey: key, payload: body }); // gravado ANTES de responder
-  if (r.duplicate) return send(res, 200, { status: 'duplicate', inboxId: r.id });
-  platform.inboxWorker.kick();
-  return send(res, 202, { status: 'accepted', inboxId: r.id });
-}
-
-/** Formato do /jobs/<id> que o Painel já conhece (status: running | ok | partial | aborted | failed). */
-function legacyJob(run: RunRow) {
+/** Status de uma execução para quem chamou o webhook (status: running | ok | partial | ignored | aborted | failed). */
+function jobView(run: RunRow) {
   const i = (run.input ?? {}) as Record<string, unknown>;
   const status = run.status === 'queued' ? 'running' : run.status === 'cancelled' || run.status === 'interrupted' ? 'aborted' : run.status;
   return {
     id: run.id,
     automation: run.automationId,
-    prontuario: i.prontuario,
     contaId: run.scope ?? undefined,
     automationId: i.automation_id,
+    trigger: run.trigger,
     sample: i.sample,
     dryRun: i.dry_run,
     status,

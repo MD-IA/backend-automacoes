@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { AttemptInfo } from '../http.js';
+import type { ContaSource } from '../integrations/painel.js';
 import type { HttpClient, Logger } from '../types.js';
 import { ValidationError, type AutomationDef, type Level, type RunContext, type RunResult } from './automation.js';
 import { Redactor } from './redact.js';
 import type { Registry } from './registry.js';
-import type { ConnectionFull, ConnectionsStore, EventKind, Instance, InstancesStore, ItemStatus, RunRow, RunsStore, RunStatus, StateStore, TriggerType } from './stores.js';
+import type { EventKind, ItemStatus, RunRow, RunsStore, RunStatus, StateStore, TriggerType } from './stores.js';
 
 export { ValidationError };
 
@@ -17,7 +18,6 @@ export class ConflictError extends Error {
 
 export interface StartRequest {
   automationId: string;
-  instanceId?: string;
   scope?: string;
   trigger: TriggerType;
   input?: unknown;
@@ -32,9 +32,9 @@ export interface StartResult {
 
 export interface EngineDeps {
   runs: RunsStore;
-  instances: InstancesStore;
-  connections: ConnectionsStore;
   state: StateStore;
+  /** Supabase do painel: de onde `ctx.conta()` lê prontuário, tokens e variáveis. */
+  painel?: ContaSource;
   registry: Registry;
   log: Logger;
   /** Cria o cliente HTTP; `onAttempt` recebe cada tentativa para entrar no log da execução. */
@@ -82,23 +82,10 @@ export class Engine {
     const def = this.d.registry.get(req.automationId);
     if (!def) throw new ValidationError(`Automação "${req.automationId}" não existe`);
 
-    let instance: Instance | undefined;
-    if (req.instanceId) {
-      instance = this.d.instances.get(req.instanceId);
-      if (!instance) throw new ValidationError(`Instância "${req.instanceId}" não existe`);
-      if (instance.automationId !== def.id) throw new ValidationError(`Instância "${instance.id}" pertence a outra automação`);
-    }
-
     const redactor = new Redactor();
     const rawInput = (req.input && typeof req.input === 'object' ? req.input : {}) as Record<string, unknown>;
     for (const k of def.secretInputs ?? []) redactor.add(rawInput[k]);
 
-    let config: unknown = instance?.config ?? {};
-    if (def.config) {
-      const r = def.config.safeParse(config);
-      if (!r.success) throw new ValidationError(`Configuração da instância inválida: ${issues(r.error)}`);
-      config = r.data;
-    }
     let input: unknown = req.input ?? {};
     if (def.input) {
       const r = def.input.safeParse(input);
@@ -106,30 +93,29 @@ export class Engine {
       input = r.data;
     }
 
-    const scope = instance?.scope ?? req.scope ?? def.scopeOf?.(input, config) ?? undefined;
-    const lockKey = def.concurrency ? `${def.id}:${def.concurrency.key({ input, config, instanceId: instance?.id, scope })}` : undefined;
+    const scope = req.scope ?? def.scopeOf?.(input) ?? undefined;
+    const lockKey = def.concurrency ? `${def.id}:${def.concurrency.key({ input, scope })}` : undefined;
     const prev = lockKey ? this.locks.get(lockKey) : undefined;
     if (prev && (def.concurrency?.onConflict ?? 'reject') === 'reject') throw new ConflictError(prev.runId);
 
     const id = randomUUID();
-    this.d.runs.create({ id, automationId: def.id, automationVersion: def.version, instanceId: instance?.id, scope, trigger: req.trigger, input: redactor.deep(input), parentRunId: req.parentRunId });
+    this.d.runs.create({ id, automationId: def.id, automationVersion: def.version, scope, trigger: req.trigger, input: redactor.deep(input), parentRunId: req.parentRunId });
 
     let release!: () => void;
     const myTurn = new Promise<void>((r) => (release = r));
     if (lockKey) this.locks.set(lockKey, { promise: myTurn, runId: id });
 
-    const done = this.execute({ id, def, instance, input, config, scope, trigger: req.trigger, redactor, prev, release, lockKey });
+    const done = this.execute({ id, def, input, scope, trigger: req.trigger, redactor, prev, release, lockKey });
     this.pending.add(done);
     void done.finally(() => this.pending.delete(done));
     return { run: this.d.runs.get(id)!, done };
   }
 
-  /** Registra uma execução que NÃO chegou a rodar (ex.: agendamento pulado porque a anterior ainda roda). */
+  /** Registra uma execução que NÃO chegou a rodar (ex.: disparo recusado porque a anterior da mesma conta ainda roda). */
   record(req: StartRequest, status: Extract<RunStatus, 'ignored' | 'failed'>, message: string): RunRow {
     const def = this.d.registry.get(req.automationId);
     const id = randomUUID();
-    const scope = req.scope ?? (req.instanceId ? this.d.instances.get(req.instanceId)?.scope ?? undefined : undefined);
-    this.d.runs.create({ id, automationId: req.automationId, automationVersion: def?.version, instanceId: req.instanceId, scope, trigger: req.trigger, status });
+    this.d.runs.create({ id, automationId: req.automationId, automationVersion: def?.version, scope: req.scope, trigger: req.trigger, status });
     this.d.runs.addEvent({ runId: id, level: status === 'failed' ? 'error' : 'warn', kind: 'system', message });
     this.d.runs.finish(id, { status, error: status === 'failed' ? message : undefined, summary: { motivo: message }, itemsOk: 0, itemsFailed: 0, itemsSkipped: 0 });
     return this.d.runs.get(id)!;
@@ -166,9 +152,7 @@ export class Engine {
   private async execute(p: {
     id: string;
     def: AutomationDef;
-    instance?: Instance;
     input: unknown;
-    config: unknown;
     scope?: string;
     trigger: TriggerType;
     redactor: Redactor;
@@ -176,7 +160,7 @@ export class Engine {
     release: () => void;
     lockKey?: string;
   }): Promise<RunRow> {
-    const { id, def, instance, redactor } = p;
+    const { id, def, redactor } = p;
     const rt: Runtime = { ac: new AbortController() };
     this.runtimes.set(id, rt);
     const counters = { ok: 0, failed: 0, skipped: 0 };
@@ -205,7 +189,7 @@ export class Engine {
       rt.ac.signal.throwIfAborted();
 
       this.d.runs.setRunning(id);
-      w.event('info', 'system', `Execução iniciada (gatilho: ${p.trigger}${instance ? `, instância: ${instance.id}` : ''})`);
+      w.event('info', 'system', `Execução iniciada (gatilho: ${p.trigger}${p.scope ? `, conta: ${p.scope}` : ''})`);
       if (def.timeoutMs) {
         timer = setTimeout(() => {
           rt.reason ??= 'timeout';
@@ -291,9 +275,7 @@ export class Engine {
   private buildContext(p: {
     id: string;
     def: AutomationDef;
-    instance?: Instance;
     input: unknown;
-    config: unknown;
     scope?: string;
     trigger: TriggerType;
     redactor: Redactor;
@@ -301,8 +283,9 @@ export class Engine {
     counters: { ok: number; failed: number; skipped: number };
     w: ReturnType<Engine['writer']>;
   }): RunContext {
-    const { id, def, instance, redactor, w, counters } = p;
-    const stateOwner = instance?.id ?? `adhoc:${def.id}:${p.scope ?? '-'}`;
+    const { id, def, redactor, w, counters } = p;
+    const stateOwner = `${def.id}:${p.scope ?? '-'}`;
+    const painel = this.d.painel;
     let lastProgress = 0;
 
     const makeHttp = (logSuccess: boolean): HttpClient =>
@@ -329,30 +312,13 @@ export class Engine {
         });
       });
 
-    const resolveConnection = (role: string, required: boolean): ConnectionFull | undefined => {
-      const req = def.connections?.[role];
-      if (!req) throw new Error(`A automação "${def.id}" não declara o papel de conexão "${role}"`);
-      const connId = instance?.connections[role];
-      if (!connId) {
-        if (required && !req.optional) throw new Error(instance ? `A instância "${instance.id}" não tem a conexão "${role}" configurada` : `Execução avulsa sem instância: informe as credenciais na entrada (papel "${role}")`);
-        return undefined;
-      }
-      const c = this.d.connections.get(connId);
-      if (!c) throw new Error(`Conexão "${connId}" (papel "${role}") não existe`);
-      if (!req.systems.includes(c.system)) throw new Error(`Conexão "${connId}" é do sistema "${c.system}", mas o papel "${role}" aceita: ${req.systems.join(', ')}`);
-      for (const s of Object.values(c.secrets)) redactor.add(s);
-      return c;
-    };
-
     const level = (l: Level) => (message: string, data?: unknown) => w.event(l, 'log', message, data);
-    return {
+    const ctx: RunContext = {
       runId: id,
       automationId: def.id,
-      instanceId: instance?.id,
       scope: p.scope,
       trigger: p.trigger,
       input: p.input,
-      config: p.config,
       signal: p.rt.ac.signal,
       log: { debug: level('debug'), info: level('info'), warn: level('warn'), error: level('error') },
       async step(name, fn) {
@@ -392,8 +358,25 @@ export class Engine {
         delete: (k) => this.d.state.delete(stateOwner, k),
         keys: (prefix) => this.d.state.keys(stateOwner, prefix),
       },
-      connection: (role) => resolveConnection(role, true)!,
-      tryConnection: (role) => resolveConnection(role, false),
+      conta: (painelAutomationId) =>
+        ctx.step('Buscar a configuração da conta no painel', async () => {
+          if (!painel) throw new Error('Conexão com o Supabase do painel não configurada (PAINEL_SUPABASE_URL e PAINEL_SUPABASE_SERVICE_KEY)');
+          if (!p.scope) throw new Error('Execução sem conta_id: não há de onde buscar a configuração');
+          const c = await painel.getConta(p.scope, painelAutomationId, p.rt.ac.signal);
+          if (!c) throw new Error(`A conta "${p.scope}" não tem configuração salva no painel`);
+          redactor.add(c.apiToken);
+          redactor.add(c.crmToken);
+          w.event('info', 'log', 'Configuração da conta carregada', {
+            prontuario: c.prontuario,
+            tokenProntuario: !!c.apiToken,
+            tokenCrm: !!c.crmToken,
+            amplimedIdentifier: c.amplimedIdentifier,
+            automacaoDoPainel: c.automation?.name ?? painelAutomationId ?? null,
+            ativaNaConta: painelAutomationId ? c.activeAutomations.includes(painelAutomationId) : null,
+            variaveis: Object.keys(c.variables),
+          });
+          return c;
+        }),
       sleep: (ms) =>
         new Promise<void>((resolve, reject) => {
           const t = setTimeout(resolve, ms);
@@ -401,6 +384,7 @@ export class Engine {
         }),
       redact: (s) => redactor.add(s),
     };
+    return ctx;
   }
 }
 

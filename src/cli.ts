@@ -49,7 +49,7 @@ const ac = new AbortController();
 process.on('SIGINT', () => ac.abort());
 
 const report = await runSync({
-  adapter: getAdapter(prontuario),
+  adapter: getAdapter(prontuario, { amplimedIdentifier: process.env.AMPLIMED_IDENTIFIER }),
   token: apiToken,
   http,
   crm: dryRun ? undefined : new InfiniteCrmClient({ baseUrl: config.crmBaseUrl, token: crmToken, http }),

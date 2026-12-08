@@ -4,12 +4,12 @@ import { z } from 'zod';
 import { RetryingHttpClient } from '../src/http.js';
 import { silentLogger } from '../src/logger.js';
 import { defineAutomation, type AutomationDef } from '../src/platform/automation.js';
-import { deriveKey } from '../src/platform/crypto.js';
 import { DB } from '../src/platform/db.js';
 import { ConflictError, Engine, ValidationError } from '../src/platform/engine.js';
 import { Registry } from '../src/platform/registry.js';
-import { ConnectionsStore, InstancesStore, RunsStore, StateStore } from '../src/platform/stores.js';
+import { RunsStore, StateStore } from '../src/platform/stores.js';
 import type { HttpClient } from '../src/types.js';
+import { FakePainel } from './helpers.js';
 
 const deferred = <T = void>() => {
   let resolve!: (v: T) => void;
@@ -17,20 +17,19 @@ const deferred = <T = void>() => {
   return { promise, resolve };
 };
 
-function setup(defs: AutomationDef[], opts: { maxConcurrent?: number; makeHttp?: (onAttempt: any) => HttpClient } = {}) {
+function setup(defs: AutomationDef[], opts: { maxConcurrent?: number; makeHttp?: (onAttempt: any) => HttpClient; painel?: FakePainel | null } = {}) {
   const db = new DB(':memory:');
   const runs = new RunsStore(db);
-  const instances = new InstancesStore(db);
-  const connections = new ConnectionsStore(db, deriveKey('chave-mestra-de-teste-bem-comprida-1'));
   const state = new StateStore(db);
   const registry = new Registry();
-  defs.forEach((d) => registry.register(d));
+  defs.forEach((d) => registry.register({ webhooks: [{ path: d.id }], ...d }));
+  const painel = opts.painel === undefined ? new FakePainel() : opts.painel;
   const engine = new Engine({
-    runs, instances, connections, state, registry, log: silentLogger,
+    runs, state, painel: painel ?? undefined, registry, log: silentLogger,
     makeHttp: opts.makeHttp ?? (() => ({ request: async () => ({ status: 200, json: {} }) })),
     maxConcurrent: opts.maxConcurrent ?? 8,
   });
-  return { db, runs, instances, connections, state, registry, engine };
+  return { db, runs, state, registry, engine, painel };
 }
 
 const basic = defineAutomation({
@@ -122,7 +121,7 @@ test('falha: status failed, erro registrado com stack, itens e eventos preservad
 test('resultado "ignorado" (nada a fazer)', async () => {
   const ign = defineAutomation({ id: 'ign', name: 'I', version: '1', async run() { return { status: 'ignored', summary: { motivo: 'não é paciente' } }; } });
   const { engine } = setup([ign]);
-  const f = await engine.start({ automationId: 'ign', trigger: 'inbox' }).done;
+  const f = await engine.start({ automationId: 'ign', trigger: 'webhook' }).done;
   assert.equal(f.status, 'ignored');
 });
 
@@ -153,9 +152,9 @@ test('concorrência "queue": executa em sequência, na ordem de chegada', async 
     async run(ctx) { order.push(`início ${ctx.input.n}`); if (ctx.input.n === '1') await gate.promise; order.push(`fim ${ctx.input.n}`); },
   });
   const { engine } = setup([seq]);
-  const a = engine.start({ automationId: 'seq', trigger: 'inbox', input: { n: '1' } });
-  const b = engine.start({ automationId: 'seq', trigger: 'inbox', input: { n: '2' } });
-  const c = engine.start({ automationId: 'seq', trigger: 'inbox', input: { n: '3' } });
+  const a = engine.start({ automationId: 'seq', trigger: 'webhook', input: { n: '1' } });
+  const b = engine.start({ automationId: 'seq', trigger: 'webhook', input: { n: '2' } });
+  const c = engine.start({ automationId: 'seq', trigger: 'webhook', input: { n: '3' } });
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(order, ['início 1']);
   assert.equal((await Promise.resolve(b.run)).status, 'queued');
@@ -245,66 +244,59 @@ test('ctx.http registra cada tentativa; sucesso silenciado em clientes "quietos"
   assert.match(fail.request, /"nome":"João"/);
 });
 
-test('conexões: papel declarado, sistema validado, segredo censurado depois de lido', async () => {
+test('ctx.conta(): lê a conta no painel, censura os tokens e falha com mensagem clara', async () => {
   const usa = defineAutomation({
-    id: 'usa-conexao', name: 'U', version: '1',
-    connections: { crm: { systems: ['infinitecrm'] }, extra: { systems: ['feegow'], optional: true } },
+    id: 'usa-conta', name: 'U', version: '1',
+    input: z.object({ conta_id: z.string(), automation_id: z.string().optional() }),
+    scopeOf: (i) => i.conta_id,
     async run(ctx) {
-      const c = ctx.connection('crm');
-      ctx.log.info(`vou usar o token ${c.secrets.token}`);
-      assert.equal(ctx.tryConnection('extra'), undefined);
-      return { summary: { sistema: c.system, base: c.config.baseUrl } };
+      const c = await ctx.conta(ctx.input.automation_id);
+      ctx.log.info(`vou usar ${c.apiToken} e ${c.crmToken}`);
+      return { summary: { prontuario: c.prontuario, variaveis: c.variables } };
     },
   });
-  const { engine, runs, connections, instances } = setup([usa]);
-  connections.create({ id: 'crm-x', system: 'infinitecrm', name: 'CRM X', secrets: { token: 'credencial_sintetica_super_secreta' }, config: { baseUrl: 'https://crm.test' } });
-  connections.create({ id: 'feegow-x', system: 'feegow', name: 'FG', secrets: { token: 'x' } });
-  instances.create({ id: 'inst-ok', automationId: 'usa-conexao', name: 'ok', connections: { crm: 'crm-x' } });
-  instances.create({ id: 'inst-errada', automationId: 'usa-conexao', name: 'errada', connections: { crm: 'feegow-x' } });
-  instances.create({ id: 'inst-sem', automationId: 'usa-conexao', name: 'sem' });
+  const painel = new FakePainel().conta('c1', { prontuario: 'feegow', apiToken: 'token_prontuario_sintetico', crmToken: 'token_crm_sintetico', variables: { dias: '30' } });
+  const { engine, runs } = setup([usa], { painel });
 
-  const ok = await engine.start({ automationId: 'usa-conexao', instanceId: 'inst-ok', trigger: 'manual' }).done;
+  const ok = await engine.start({ automationId: 'usa-conta', trigger: 'manual', input: { conta_id: 'c1', automation_id: 'a-1' } }).done;
   assert.equal(ok.status, 'ok');
-  assert.deepEqual(ok.summary, { sistema: 'infinitecrm', base: 'https://crm.test' });
-  assert.ok(!JSON.stringify(runs.events(ok.id)).includes('credencial_sintetica_super_secreta'));
+  assert.equal(ok.scope, 'c1');
+  assert.equal(ok.trigger, 'manual');
+  assert.deepEqual(ok.summary, { prontuario: 'feegow', variaveis: { dias: '30' } });
+  assert.deepEqual(painel.calls.at(-1), { contaId: 'c1', automationId: 'a-1' });
+  const ev = JSON.stringify(runs.events(ok.id));
+  assert.ok(!ev.includes('token_prontuario_sintetico') && !ev.includes('token_crm_sintetico'), 'tokens lidos do painel são censurados');
+  assert.match(ev, /Buscar a configuração da conta no painel/);
 
-  const errada = await engine.start({ automationId: 'usa-conexao', instanceId: 'inst-errada', trigger: 'manual' }).done;
-  assert.match(errada.error!, /aceita: infinitecrm/);
-  const sem = await engine.start({ automationId: 'usa-conexao', instanceId: 'inst-sem', trigger: 'manual' }).done;
-  assert.match(sem.error!, /não tem a conexão "crm"/);
-  const avulsa = await engine.start({ automationId: 'usa-conexao', trigger: 'webhook' }).done;
-  assert.match(avulsa.error!, /sem instância/);
+  const semConta = await engine.start({ automationId: 'usa-conta', trigger: 'manual', input: { conta_id: 'nao-existe' } }).done;
+  assert.equal(semConta.status, 'failed');
+  assert.match(semConta.error!, /não tem configuração salva no painel/);
+
+  painel.fail = new Error('Supabase fora do ar');
+  const fora = await engine.start({ automationId: 'usa-conta', trigger: 'manual', input: { conta_id: 'c1' } }).done;
+  assert.match(fora.error!, /Supabase fora do ar/);
+
+  const { engine: e2 } = setup([usa], { painel: null });
+  const semPainel = await e2.start({ automationId: 'usa-conta', trigger: 'manual', input: { conta_id: 'c1' } }).done;
+  assert.match(semPainel.error!, /PAINEL_SUPABASE_URL/);
 });
 
-test('estado persistente: por instância, sobrevive entre execuções, isolado entre instâncias', async () => {
+test('estado persistente: por automação e conta, sobrevive entre execuções, isolado entre contas', async () => {
   const cont = defineAutomation({
     id: 'contador', name: 'C', version: '1',
     async run(ctx) { const n = (ctx.state.get<number>('n') ?? 0) + 1; ctx.state.set('n', n); return { summary: { n } }; },
   });
-  const { engine, instances } = setup([cont]);
-  instances.create({ id: 'a1', automationId: 'contador', name: 'A' });
-  instances.create({ id: 'b1', automationId: 'contador', name: 'B' });
-  const run = async (id?: string) => (await engine.start({ automationId: 'contador', instanceId: id, trigger: 'manual' }).done).summary as { n: number };
+  const { engine } = setup([cont]);
+  const run = async (scope?: string) => (await engine.start({ automationId: 'contador', scope, trigger: 'manual' }).done).summary as { n: number };
   assert.equal((await run('a1')).n, 1);
   assert.equal((await run('a1')).n, 2);
   assert.equal((await run('b1')).n, 1);
-  assert.equal((await run()).n, 1, 'avulsa tem estado próprio');
-});
-
-test('config da instância é validada com zod', () => {
-  const comCfg = defineAutomation({ id: 'cfg', name: 'Cfg', version: '1', config: z.object({ horas: z.number().min(1) }), async run() {} });
-  const { engine, instances } = setup([comCfg]);
-  instances.create({ id: 'i1', automationId: 'cfg', name: 'i', config: { horas: 0 } });
-  assert.throws(() => engine.start({ automationId: 'cfg', instanceId: 'i1', trigger: 'manual' }), /Configuração da instância inválida: horas/);
-  instances.create({ id: 'i2', automationId: 'cfg', name: 'i', config: { horas: 2 } });
-  engine.start({ automationId: 'cfg', instanceId: 'i2', trigger: 'manual' });
-  instances.create({ id: 'i3', automationId: 'basica', name: 'x' });
-  assert.throws(() => engine.start({ automationId: 'cfg', instanceId: 'i3', trigger: 'manual' }), /outra automação/);
+  assert.equal((await run()).n, 1, 'sem conta tem estado próprio');
 });
 
 test('record(): registra execução que não rodou (ignorada/falha) para aparecer na interface', () => {
   const { engine, runs } = setup([basic]);
-  const r = engine.record({ automationId: 'basica', trigger: 'schedule' }, 'ignored', 'A execução anterior ainda estava em andamento');
+  const r = engine.record({ automationId: 'basica', scope: 'c1', trigger: 'schedule' }, 'ignored', 'A execução anterior ainda estava em andamento');
   assert.equal(r.status, 'ignored');
   assert.match(runs.events(r.id)[0]!.message, /anterior/);
 });

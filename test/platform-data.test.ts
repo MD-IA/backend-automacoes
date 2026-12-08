@@ -1,28 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { deriveKey, open, seal } from '../src/platform/crypto.js';
 import { DB, ftsQuery } from '../src/platform/db.js';
 import { MIGRATIONS } from '../src/platform/migrations.js';
 import { Redactor } from '../src/platform/redact.js';
-import { ConnectionsStore, InboxStore, InstancesStore, purgeOlderThan, RunsStore, StateStore } from '../src/platform/stores.js';
+import { purgeOlderThan, RunsStore, StateStore } from '../src/platform/stores.js';
 
-const KEY = deriveKey('uma-chave-mestra-de-teste-bem-longa-123');
 const mk = () => {
   const db = new DB(':memory:');
-  return { db, conns: new ConnectionsStore(db, KEY), inst: new InstancesStore(db), runs: new RunsStore(db), inbox: new InboxStore(db), state: new StateStore(db) };
+  return { db, runs: new RunsStore(db), state: new StateStore(db) };
 };
 const DAY = 86_400_000;
-
-test('cripto: ida e volta, adulteração e chave errada são rejeitadas', () => {
-  const blob = seal(KEY, '{"token":"abc"}');
-  assert.equal(open(KEY, blob), '{"token":"abc"}');
-  assert.notEqual(seal(KEY, 'x').toString('hex'), seal(KEY, 'x').toString('hex'), 'IV aleatório');
-  const tampered = Buffer.from(blob);
-  tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 1;
-  assert.throws(() => open(KEY, tampered));
-  assert.throws(() => open(deriveKey('outra-chave-mestra-bem-longa-45678'), blob));
-  assert.throws(() => deriveKey('curta'), /24 caracteres/);
-});
 
 test('redactor: por nome de campo e por valor, em objetos e URLs', () => {
   const r = new Redactor(['super-token-123']);
@@ -42,41 +29,6 @@ test('ftsQuery: texto livre vira consulta segura', () => {
   assert.equal(ftsQuery('pedido 12 34'), '"pedido"* "12"* "34"*', 'texto comum não é colado');
   assert.equal(ftsQuery('João "da" Silva'), '"João"* "da"* "Silva"*');
   assert.equal(ftsQuery('---'), null);
-});
-
-test('conexões: segredos criptografados no banco, list sem valores, merge no update, bloqueia apagar em uso', () => {
-  const { db, conns, inst } = mk();
-  conns.create({ id: 'feegow-x', system: 'feegow', name: 'Feegow Clínica X', secrets: { token: 'TOKEN-SECRETO-123' }, config: { baseUrl: 'https://f.test' } });
-  const raw = db.get<{ secrets_enc: Uint8Array }>('SELECT secrets_enc FROM connections WHERE id = ?', 'feegow-x')!;
-  assert.ok(!Buffer.from(raw.secrets_enc).toString('utf8').includes('TOKEN-SECRETO'), 'não pode estar em texto claro');
-  assert.deepEqual(conns.list().map((c) => ({ id: c.id, keys: c.secretKeys })), [{ id: 'feegow-x', keys: ['token'] }]);
-  assert.ok(!JSON.stringify(conns.list()).includes('TOKEN-SECRETO'));
-  assert.equal(conns.get('feegow-x')!.secrets.token, 'TOKEN-SECRETO-123');
-  conns.update('feegow-x', { secrets: { extra: 'outro-segredo' } });
-  assert.deepEqual(Object.keys(conns.get('feegow-x')!.secrets).sort(), ['extra', 'token']);
-  inst.create({ id: 'sync-x', automationId: 'a', name: 'Sync X', connections: { prontuario: 'feegow-x' } });
-  assert.throws(() => conns.delete('feegow-x'), /em uso/);
-  inst.delete('sync-x');
-  conns.delete('feegow-x');
-  assert.equal(conns.list().length, 0);
-  assert.throws(() => new ConnectionsStore(db, null).create({ id: 'ab', system: 's', name: 'n', secrets: {} }), /APP_SECRET_KEY/);
-  assert.throws(() => conns.create({ id: 'Id Inválido!', system: 's', name: 'n', secrets: {} }), /inválido/);
-});
-
-test('instâncias: criação, token de webhook único, update zera next_run_at', () => {
-  const { inst } = mk();
-  const a = inst.create({ id: 'inst-a', automationId: 'x', name: 'A', scope: 'clinica-a', scheduleCron: '0 6 * * *', enabled: true });
-  const b = inst.create({ id: 'inst-b', automationId: 'x', name: 'B' });
-  assert.notEqual(a.webhookToken, b.webhookToken);
-  assert.equal(a.webhookToken.length, 48);
-  assert.equal(b.enabled, false);
-  inst.setNextRun('inst-a', 123);
-  assert.equal(inst.get('inst-a')!.nextRunAt, 123);
-  inst.update('inst-a', { scheduleCron: '0 7 * * *' });
-  assert.equal(inst.get('inst-a')!.nextRunAt, null);
-  assert.deepEqual(inst.schedulable().map((i) => i.id), ['inst-a']);
-  const t = a.webhookToken;
-  assert.notEqual(inst.rotateToken('inst-a').webhookToken, t);
 });
 
 test('execuções: eventos, itens e busca de texto por nome, telefone e acento', () => {
@@ -112,7 +64,7 @@ test('evento com dados enormes é truncado', () => {
 test('lista de execuções: filtros e esconder ignoradas', () => {
   const { runs } = mk();
   const mkRun = (id: string, status: 'ok' | 'ignored' | 'failed', automationId: string, t: number) => {
-    runs.create({ id, automationId, trigger: 'inbox', now: t });
+    runs.create({ id, automationId, trigger: 'schedule', now: t });
     runs.finish(id, { status, itemsOk: 0, itemsFailed: 0, itemsSkipped: 0, now: t });
   };
   mkRun('a', 'ok', 'x', 1000);
@@ -124,8 +76,8 @@ test('lista de execuções: filtros e esconder ignoradas', () => {
   assert.deepEqual(runs.list({ status: ['failed', 'ok'], since: 1500 }).map((r) => r.id), ['c']);
 });
 
-test('boot: execuções em andamento viram "interrompido" e a fila volta a "pendente"', () => {
-  const { runs, inbox } = mk();
+test('boot: execuções em andamento viram "interrompido"', () => {
+  const { runs } = mk();
   runs.create({ id: 'r1', automationId: 'a', trigger: 'manual' });
   runs.setRunning('r1');
   runs.create({ id: 'r2', automationId: 'a', trigger: 'manual' });
@@ -135,39 +87,9 @@ test('boot: execuções em andamento viram "interrompido" e a fila volta a "pend
   assert.equal(runs.get('r1')!.status, 'interrupted');
   assert.equal(runs.get('r3')!.status, 'ok');
   assert.match(runs.events('r1')[0]!.message, /reiniciado/);
-
-  inbox.enqueue({ instanceId: 'i', idempotencyKey: 'k1', payload: { a: 1 } });
-  inbox.claim(10);
-  assert.equal(inbox.recoverProcessing(), 1);
-  assert.equal(inbox.list({ status: 'pending' }).length, 1);
 });
 
-test('inbox: idempotência, claim atômico, retry com atraso e ignorados', () => {
-  const { inbox } = mk();
-  const a = inbox.enqueue({ instanceId: 'i', idempotencyKey: 'msg-1', payload: { t: 'oi' }, now: 1000 });
-  const dup = inbox.enqueue({ instanceId: 'i', idempotencyKey: 'msg-1', payload: { t: 'oi de novo' }, now: 1001 });
-  assert.equal(a.duplicate, false);
-  assert.equal(dup.duplicate, true);
-  assert.equal(dup.id, a.id);
-  assert.equal(inbox.enqueue({ instanceId: 'outra', idempotencyKey: 'msg-1', payload: {} }).duplicate, false, 'chave é por instância');
-  assert.equal(inbox.enqueue({ instanceId: 'i', payload: 1 }).duplicate, false);
-  assert.equal(inbox.enqueue({ instanceId: 'i', payload: 1 }).duplicate, false, 'sem chave nunca deduplica');
-
-  const claimed = inbox.claim(1, 2000);
-  assert.equal(claimed.length, 1);
-  assert.equal(claimed[0]!.attempts, 1);
-  assert.equal(claimed[0]!.status, 'processing');
-  inbox.retryAt(a.id, 5000, 'erro 500');
-  assert.equal(inbox.claim(10, 4000).some((r) => r.id === a.id), false, 'ainda em espera');
-  assert.equal(inbox.claim(10, 6000).find((r) => r.id === a.id)!.attempts, 2);
-  inbox.finish(a.id, { status: 'done', runId: 'run-9' });
-  assert.equal(inbox.get(a.id)!.runId, 'run-9');
-
-  const ign = inbox.enqueue({ instanceId: 'i', payload: {}, status: 'ignored', reason: 'instância desligada' });
-  assert.equal(inbox.get(ign.id)!.status, 'ignored');
-});
-
-test('estado persistente: get/set/delete/keys e isolamento por dono', () => {
+test('estado persistente: get/set/delete/keys e isolamento por dono (automação:conta)', () => {
   const { state } = mk();
   state.set('inst-a', 'avisados:1', { em: 1 });
   state.set('inst-a', 'avisados:2', true);
@@ -181,8 +103,8 @@ test('estado persistente: get/set/delete/keys e isolamento por dono', () => {
   assert.equal(state.get('inst-a', 'avisados:1'), undefined);
 });
 
-test('retenção: apaga runs/eventos/itens/entrada antigos (e o índice de busca), mantém recentes e o ESTADO', () => {
-  const { db, runs, inbox, state } = mk();
+test('retenção: apaga runs/eventos/itens antigos (e o índice de busca), mantém recentes e o ESTADO', () => {
+  const { db, runs, state } = mk();
   const now = 100 * DAY;
   const old = now - 31 * DAY;
   const recent = now - 2 * DAY;
@@ -191,14 +113,13 @@ test('retenção: apaga runs/eventos/itens/entrada antigos (e o índice de busca
     runs.finish(id, { status: 'ok', itemsOk: 1, itemsFailed: 0, itemsSkipped: 0, now: t });
     runs.addEvent({ runId: id, level: 'info', kind: 'log', message: `evento ${id} Conceição`, ts: t });
     runs.addItem({ runId: id, key: id, status: 'ok', label: `Paciente ${id}`, ts: t });
-    inbox.enqueue({ instanceId: 'i', idempotencyKey: id, payload: {}, status: 'done', now: t });
   }
   runs.create({ id: 'rodando-velho', automationId: 'a', trigger: 'manual', now: old });
   runs.setRunning('rodando-velho', old);
   state.set('i', 'k', 'permanece', old);
 
-  const res = purgeOlderThan(db, runs, inbox, 30, now);
-  assert.deepEqual({ runs: res.runs, events: res.events, items: res.items, inbox: res.inbox }, { runs: 1, events: 1, items: 1, inbox: 1 });
+  const res = purgeOlderThan(db, runs, 30, now);
+  assert.deepEqual({ runs: res.runs, events: res.events, items: res.items }, { runs: 1, events: 1, items: 1 });
   assert.equal(runs.get('velho'), undefined);
   assert.ok(runs.get('novo'));
   assert.ok(runs.get('rodando-velho'), 'execução em andamento nunca é apagada');

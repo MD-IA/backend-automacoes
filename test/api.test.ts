@@ -9,6 +9,7 @@ import { normalizeError, tzOffsetSeconds } from '../src/api.js';
 import { silentLogger } from '../src/logger.js';
 import { defineAutomation } from '../src/platform/automation.js';
 import { createPlatform, type Platform } from '../src/platform/platform.js';
+import { FakePainel } from './helpers.js';
 import { Registry } from '../src/platform/registry.js';
 import { createApp } from '../src/server.js';
 
@@ -23,28 +24,27 @@ after(async () => {
   rmSync(webDir, { recursive: true, force: true });
 });
 
-const inboundAuto = defineAutomation({
+const syncAuto = defineAutomation({
   id: 'recebe-msg',
   name: 'Receber mensagens',
   version: '2.1.0',
-  input: z.object({ messageId: z.string(), api_token: z.string().optional() }),
+  input: z.object({ conta_id: z.string(), api_token: z.string().optional() }),
   secretInputs: ['api_token'],
-  config: z.object({ modo: z.enum(['a', 'b']).default('a'), limite: z.number().int().min(1).optional() }),
-  connections: { crm: { systems: ['infinitecrm'] } },
-  triggers: { schedule: true, inbound: { idempotencyKey: (b) => (b as { messageId?: string }).messageId } },
-  concurrency: { key: () => 'unica' },
+  scopeOf: (i) => i.conta_id,
+  webhooks: [{ path: 'recebe-msg' }, { path: 'recebe-msg-antigo' }],
   async run(ctx) {
-    await ctx.sleep(ctx.config.limite ?? 5);
+    await ctx.sleep(5);
     return { summary: { ok: true } };
   },
 });
-const plainAuto = defineAutomation({ id: 'so-manual', name: 'Só manual', version: '1.0.0', async run() {} });
+const plainAuto = defineAutomation({ id: 'so-manual', name: 'Só manual', version: '1.0.0', webhooks: [{ path: 'so-manual' }], async run() {} });
 
-async function boot(opts: { secretKey?: string } = {}) {
+async function boot(opts: { painel?: FakePainel | null } = {}) {
   const registry = new Registry();
-  registry.register(inboundAuto);
+  registry.register(syncAuto);
   registry.register(plainAuto);
-  const platform = await createPlatform({ dbPath: ':memory:', secretKey: opts.secretKey ?? 'chave-mestra-de-teste-bem-comprida-1', registry, log: silentLogger, makeHttp: () => ({ request: async () => ({ status: 200, json: {} }) }) });
+  const painel = opts.painel === undefined ? new FakePainel() : opts.painel;
+  const platform = await createPlatform({ dbPath: ':memory:', registry, painel, log: silentLogger, makeHttp: () => ({ request: async () => ({ status: 200, json: {} }) }) });
   const server = createApp({ platform, webhookSecret: 's3cret', webDir });
   await new Promise<void>((r) => server.listen(0, r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -57,14 +57,11 @@ async function boot(opts: { secretKey?: string } = {}) {
   };
   abertos.push(close);
 
-  /** Cliente com "cookie jar" e CSRF, como o navegador. */
-  const client = () => {
-    let cookie = '';
-    let csrf = '';
+  /** Cliente como o painel: manda o access token do Supabase em Authorization. */
+  const client = (token?: string) => {
     const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
       const h: Record<string, string> = { ...headers };
-      if (cookie) h.cookie = cookie;
-      if (csrf && method !== 'GET' && !('x-csrf-token' in h)) h['x-csrf-token'] = csrf;
+      if (token) h.authorization = `Bearer ${token}`;
       if (body !== undefined) h['content-type'] = 'application/json';
       const res = await fetch(base + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
       const text = await res.text();
@@ -72,31 +69,17 @@ async function boot(opts: { secretKey?: string } = {}) {
       try { json = JSON.parse(text); } catch { /* não é JSON */ }
       return { status: res.status, json, text, headers: res.headers };
     };
-    const login = async (username = 'ana', password = 'senha-bem-grande-1') => {
-      const r = await call('POST', '/api/login', { username, password });
-      const set = r.headers.get('set-cookie');
-      if (r.status === 200 && set) {
-        cookie = set.split(';')[0]!;
-        csrf = r.json.csrf;
-      }
-      return r;
-    };
-    return { call, login, get cookie() { return cookie; } };
+    return { call, token };
   };
-  return { platform, base, close, client };
+  return { platform, base, close, client, painel };
 }
 type T = Awaited<ReturnType<typeof boot>>;
-const withUser = async (t: T) => {
-  await t.platform.auth.createUser('ana', 'senha-bem-grande-1');
-  const c = t.client();
-  await c.login();
-  return c;
-};
+const withUser = async (t: T) => t.client('token-bom');
 
 /** Cria uma execução pronta no banco, para testar as consultas. */
-function seedRun(p: Platform, o: { id: string; automationId?: string; status: any; at: number; scope?: string; instanceId?: string; trigger?: any; error?: string }) {
+function seedRun(p: Platform, o: { id: string; automationId?: string; status: any; at: number; scope?: string; trigger?: any; error?: string; input?: unknown }) {
   const automationId = o.automationId ?? 'recebe-msg';
-  p.runs.create({ id: o.id, automationId, automationVersion: p.registry.get(automationId)?.version, trigger: o.trigger ?? 'schedule', scope: o.scope, instanceId: o.instanceId, now: o.at });
+  p.runs.create({ id: o.id, automationId, automationVersion: p.registry.get(automationId)?.version, trigger: o.trigger ?? 'schedule', scope: o.scope, input: o.input, now: o.at });
   p.runs.setRunning(o.id, o.at + 1000);
   p.runs.finish(o.id, { status: o.status, error: o.error, summary: { n: 1 }, itemsOk: 0, itemsFailed: 0, itemsSkipped: 0, now: o.at + 3000 });
 }
@@ -109,80 +92,37 @@ test('utilitários: normalizeError agrupa ids e números; tzOffsetSeconds (São 
   assert.equal(tzOffsetSeconds('UTC'), 0);
 });
 
-test('login: sem usuários orienta; senha errada é genérica; cookie HttpOnly + SameSite=Strict; Secure só em HTTPS', async () => {
+test('login do painel: sem Bearer 401; token inválido 401; Supabase fora 503; hub sem painel 503; /api/me', async () => {
   const t = await boot();
-  const c = t.client();
-  assert.deepEqual((await c.call('GET', '/api/status')).json, { hasUsers: false });
-  const none = await c.login();
-  assert.equal(none.status, 409);
-  assert.match(none.json.error, /ctl user:add/);
-
-  await t.platform.auth.createUser('ana', 'senha-bem-grande-1');
-  assert.deepEqual((await c.call('GET', '/api/status')).json, { hasUsers: true });
-  const bad = await c.login('ana', 'errada');
-  const unknown = await c.login('fulano', 'qualquer-coisa-1');
-  assert.equal(bad.status, 401);
-  assert.deepEqual(bad.json, unknown.json, 'mesma resposta para usuário inexistente e senha errada');
-
-  const ok = await c.login();
-  assert.equal(ok.status, 200);
-  const cookie = ok.headers.get('set-cookie')!;
-  assert.match(cookie, /^sid=[\w-]{40,}/);
-  assert.match(cookie, /HttpOnly/);
-  assert.match(cookie, /SameSite=Strict/);
-  assert.doesNotMatch(cookie, /Secure/);
-  const https = await fetch(t.base + '/api/login', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-proto': 'https' }, body: JSON.stringify({ username: 'ana', password: 'senha-bem-grande-1' }) });
-  assert.match(https.headers.get('set-cookie')!, /Secure/);
-
-  const me = await c.call('GET', '/api/me');
+  const anon = t.client();
+  for (const p of ['/api/runs', '/api/overview', '/api/automations', '/api/search?q=abc', '/api/me', '/api/runs/x/cancel']) {
+    assert.equal((await anon.call(p.endsWith('cancel') ? 'POST' : 'GET', p)).status, 401, p);
+  }
+  assert.equal((await t.client('token-falso').call('GET', '/api/runs')).status, 401);
+  const me = await (await withUser(t)).call('GET', '/api/me');
   assert.equal(me.status, 200);
-  assert.equal(me.json.user.username, 'ana');
+  assert.deepEqual(me.json.user, { id: 'u1', email: 'admin@teste.com' });
   assert.equal(me.json.timezone, 'America/Sao_Paulo');
   assert.equal(me.json.retentionDays, 30);
-  assert.ok(!JSON.stringify(me.json).includes('hash'));
+
+  t.painel!.verifyUser = async () => { throw new Error('fora do ar'); };
+  assert.equal((await (await withUser(t)).call('GET', '/api/runs')).status, 503);
+
+  const sem = await boot({ painel: null });
+  const r = await sem.client('token-bom').call('GET', '/api/runs');
+  assert.equal(r.status, 503);
+  assert.match(r.json.error, /PAINEL_SUPABASE_URL/);
   await t.close();
+  await sem.close();
 });
 
-test('rotas protegidas exigem sessão; mutações exigem CSRF e origem igual; logout invalida', async () => {
+test('cancelar uma execução em andamento', async () => {
   const t = await boot();
   const c = await withUser(t);
-  const anon = t.client();
-  for (const [m, p] of [['GET', '/api/runs'], ['GET', '/api/overview'], ['GET', '/api/instances'], ['GET', '/api/connections'], ['GET', '/api/search?q=abc'], ['POST', '/api/instances']] as const) {
-    assert.equal((await anon.call(m, p, m === 'POST' ? {} : undefined)).status, 401, `${m} ${p}`);
-  }
-  assert.equal((await c.call('GET', '/api/runs')).status, 200);
-  assert.equal((await c.call('POST', '/api/instances', { automationId: 'so-manual', name: 'x' }, { 'x-csrf-token': 'errado' })).status, 403);
-  assert.equal((await c.call('POST', '/api/instances', { automationId: 'so-manual', name: 'x' }, { origin: 'https://site-malicioso.example' })).status, 403);
-  assert.equal((await c.call('POST', '/api/instances', { automationId: 'so-manual', name: 'Normal' })).status, 201);
-
-  assert.equal((await c.call('POST', '/api/logout')).status, 200);
-  assert.equal((await c.call('GET', '/api/me')).status, 401, 'cookie antigo não vale mais');
-  await t.close();
-});
-
-test('limite de tentativas: 5 erros bloqueiam (mesmo com a senha certa) e devolvem 429', async () => {
-  const t = await boot();
-  await t.platform.auth.createUser('ana', 'senha-bem-grande-1');
-  const c = t.client();
-  for (let i = 0; i < 5; i++) assert.equal((await c.login('ana', 'errada-' + i)).status, 401);
-  const blocked = await c.login('ana', 'senha-bem-grande-1');
-  assert.equal(blocked.status, 429);
-  assert.ok(blocked.json.retryAfter > 0);
-  assert.equal((await t.client().login('outra-pessoa', 'x-bem-grande-123')).status, 401, 'outro usuário (mesmo IP) ainda não bloqueado');
-  await t.close();
-});
-
-test('trocar a senha exige a atual, valida o tamanho e derruba as outras sessões', async () => {
-  const t = await boot();
-  const a = await withUser(t);
-  const b = t.client();
-  await b.login();
-  assert.equal((await a.call('POST', '/api/me/password', { current: 'errada', next: 'nova-senha-bem-grande' })).status, 400);
-  assert.equal((await a.call('POST', '/api/me/password', { current: 'senha-bem-grande-1', next: 'curta' })).status, 400);
-  assert.equal((await a.call('POST', '/api/me/password', { current: 'senha-bem-grande-1', next: 'nova-senha-bem-grande' })).status, 200);
-  assert.equal((await b.call('GET', '/api/me')).status, 401, 'a outra sessão caiu');
-  assert.equal((await t.client().login('ana', 'senha-bem-grande-1')).status, 401);
-  assert.equal((await t.client().login('ana', 'nova-senha-bem-grande')).status, 200);
+  const { run, done } = t.platform.engine.start({ automationId: 'recebe-msg', trigger: 'manual', input: { conta_id: 'c1' } });
+  assert.deepEqual((await c.call('POST', `/api/runs/${run.id}/cancel`)).json, { cancelled: true });
+  assert.equal((await done).status, 'cancelled');
+  assert.deepEqual((await c.call('POST', `/api/runs/${run.id}/cancel`)).json, { cancelled: false });
   await t.close();
 });
 
@@ -190,16 +130,16 @@ test('execuções: filtros, paginação com total, esconder ignoradas, detalhe e
   const t = await boot();
   const c = await withUser(t);
   const now = Date.now();
-  t.platform.instances.create({ id: 'msg-x', automationId: 'recebe-msg', name: 'Clínica X', scope: 'clinica-x' });
-  seedRun(t.platform, { id: 'r1', status: 'ok', at: now - 5 * DAY, scope: 'clinica-x', instanceId: 'msg-x' });
-  seedRun(t.platform, { id: 'r2', status: 'failed', at: now - 3 * DAY, scope: 'clinica-x', instanceId: 'msg-x', error: 'HTTP 500' });
-  seedRun(t.platform, { id: 'r3', status: 'ignored', at: now - 2 * DAY, trigger: 'inbox' });
+  seedRun(t.platform, { id: 'r1', status: 'ok', at: now - 5 * DAY, scope: 'clinica-x' });
+  seedRun(t.platform, { id: 'r2', status: 'failed', at: now - 3 * DAY, scope: 'clinica-x', error: 'HTTP 500', input: { conta_id: 'clinica-x', automation_id: 'uuid-painel' } });
+  seedRun(t.platform, { id: 'r3', status: 'ignored', at: now - 2 * DAY, trigger: 'webhook' });
   seedRun(t.platform, { id: 'r4', status: 'partial', at: now - DAY, automationId: 'so-manual', trigger: 'manual' });
 
   const all = (await c.call('GET', '/api/runs')).json;
   assert.deepEqual(all.items.map((r: any) => r.id), ['r4', 'r3', 'r2', 'r1']);
   assert.equal(all.total, 4);
-  assert.equal(all.items[2].instanceName, 'Clínica X');
+  assert.equal(all.items[2].scope, 'clinica-x');
+  assert.equal(all.items[2].painelAutomationId, 'uuid-painel');
   assert.equal(all.items[2].automationName, 'Receber mensagens');
   assert.equal(all.items[2].durationMs, 2000);
   assert.deepEqual((await c.call('GET', '/api/runs?hideIgnored=1')).json.items.map((r: any) => r.id), ['r4', 'r2', 'r1']);
@@ -217,7 +157,8 @@ test('execuções: filtros, paginação com total, esconder ignoradas, detalhe e
   const d = (await c.call('GET', '/api/runs/r2')).json;
   assert.equal(d.error, 'HTTP 500');
   assert.equal(d.automationVersion, '2.1.0');
-  assert.equal(d.inbound, true);
+  assert.equal(d.automationName, 'Receber mensagens');
+  assert.deepEqual(d.input, { conta_id: 'clinica-x', automation_id: 'uuid-painel' });
   assert.equal((await c.call('GET', '/api/runs/nao-existe')).status, 404);
   await t.close();
 });
@@ -284,7 +225,7 @@ test('CSV: BOM, separador ;, aspas escapadas e proteção contra fórmulas', asy
   assert.equal(r.status, 200);
   assert.match(r.headers.get('content-type')!, /text\/csv/);
   assert.match(r.headers.get('content-disposition')!, /execucao-r1-failed\.csv/);
-  const raw = Buffer.from(await (await fetch(t.base + '/api/runs/r1/items.csv?status=failed', { headers: { cookie: c.cookie } })).arrayBuffer());
+  const raw = Buffer.from(await (await fetch(t.base + '/api/runs/r1/items.csv?status=failed', { headers: { authorization: `Bearer ${c.token}` } })).arrayBuffer());
   assert.deepEqual([...raw.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'BOM UTF-8 para o Excel abrir acentos certos');
   assert.ok(r.text.startsWith('chave;status;nome;detalhe;erro;quando'));
   assert.match(r.text, /"'=HYPERLINK\(""http:\/\/x""\)"/, 'fórmula neutralizada');
@@ -316,12 +257,10 @@ test('busca global em eventos e itens, com status da execução', async () => {
   await t.close();
 });
 
-test('painel: totais por janela, série diária de 30 dias, automações, atenção e entrada', async () => {
+test('visão geral: totais por janela, série diária de 30 dias, automações e atenção', async () => {
   const t = await boot();
   const c = await withUser(t);
   const now = Date.now();
-  t.platform.instances.create({ id: 'a1', automationId: 'recebe-msg', name: 'A1', enabled: true, scheduleCron: '0 6 * * *' });
-  t.platform.instances.setNextRun('a1', now + 3600_000);
   seedRun(t.platform, { id: 'h1', status: 'ok', at: now - 2 * 3600_000 });
   seedRun(t.platform, { id: 'h2', status: 'failed', at: now - 3 * 3600_000, error: 'quebrou' });
   seedRun(t.platform, { id: 'h3', status: 'ok', at: now - 3 * DAY });
@@ -329,7 +268,6 @@ test('painel: totais por janela, série diária de 30 dias, automações, atenç
   seedRun(t.platform, { id: 'h5', status: 'ignored', at: now - 3600_000 });
   t.platform.runs.create({ id: 'vivo', automationId: 'so-manual', trigger: 'manual' });
   t.platform.runs.setRunning('vivo');
-  t.platform.inbox.enqueue({ instanceId: 'a1', idempotencyKey: 'x', payload: {}, status: 'ignored', reason: 'desligada' });
 
   const o = (await c.call('GET', '/api/overview')).json;
   assert.equal(o.totals['24h'].ok, 1);
@@ -347,138 +285,25 @@ test('painel: totais por janela, série diária de 30 dias, automações, atenç
   assert.equal(a.lastRun.id, 'h1');
   assert.equal(a.runs7d, 3);
   assert.ok(Math.abs(a.successRate7d - 2 / 3) < 1e-9);
-  assert.deepEqual(a.instances, { total: 1, enabled: 1 });
-  assert.ok(a.nextRunAt > now);
   assert.equal(o.automations.find((x: any) => x.id === 'so-manual').successRate7d, null);
-  assert.equal(o.inbox.ignored, 1);
   await t.close();
 });
 
-test('automações: JSON Schema para formulários, com segredos marcados', async () => {
+test('automações do hub: endereços de webhook para cadastrar no painel', async () => {
   const t = await boot();
   const c = await withUser(t);
   const list = (await c.call('GET', '/api/automations')).json.items;
   const a = list.find((x: any) => x.id === 'recebe-msg');
-  assert.equal(a.inputSchema.properties.api_token['x-secret'], true);
-  assert.equal(a.inputSchema.properties.messageId.type, 'string');
-  assert.deepEqual(a.inputSchema.required, ['messageId']);
-  assert.deepEqual(a.configSchema.properties.modo.enum, ['a', 'b']);
-  assert.deepEqual(a.connections, { crm: { systems: ['infinitecrm'] } });
-  assert.deepEqual(a.triggers, { schedule: true, inbound: true, webhooks: [] });
-  assert.equal(list.find((x: any) => x.id === 'so-manual').inputSchema, null);
-  await t.close();
-});
-
-test('instâncias: criar (id por slug, único), validar, editar, ligar/desligar, token, executar, apagar', async () => {
-  const t = await boot();
-  const c = await withUser(t);
-  t.platform.connections.create({ id: 'crm-ok', system: 'infinitecrm', name: 'CRM', secrets: { token: 'segredo-do-crm-123' } });
-  t.platform.connections.create({ id: 'feegow-x', system: 'feegow', name: 'FG', secrets: { token: 'outro-segredo-12' } });
-
-  const bad = (body: object) => c.call('POST', '/api/instances', { automationId: 'recebe-msg', name: 'Teste', ...body });
-  assert.equal((await bad({ automationId: 'nao-existe' })).status, 400);
-  assert.equal((await bad({ name: '' })).status, 400);
-  assert.match((await bad({ scheduleCron: 'xyz' })).json.error, /Agendamento inválido/);
-  assert.match((await c.call('POST', '/api/instances', { automationId: 'so-manual', name: 'S', scheduleCron: '* * * * *' })).json.error, /não aceita agendamento/);
-  assert.match((await bad({ connections: { crm: 'feegow-x' } })).json.error, /aceita: infinitecrm/);
-  assert.match((await bad({ connections: { crm: 'nao-existe' } })).json.error, /não existe/);
-  assert.match((await bad({ connections: { outro: 'crm-ok' } })).json.error, /papel/);
-  assert.match((await bad({ config: { modo: 'z' } })).json.error, /Configuração inválida: modo/);
-
-  const created = await c.call('POST', '/api/instances', { automationId: 'recebe-msg', name: 'Clínica São João', scope: 'sao-joao', config: { modo: 'b' }, connections: { crm: 'crm-ok' }, scheduleCron: '0 6 * * *' });
-  assert.equal(created.status, 201);
-  assert.equal(created.json.id, 'clinica-sao-joao');
-  assert.equal(created.json.enabled, false);
-  assert.equal(created.json.scheduleTz, 'America/Sao_Paulo');
-  assert.match(created.json.webhookPath, /^\/hooks\/clinica-sao-joao\/[0-9a-f]{48}$/);
-  assert.equal((await c.call('POST', '/api/instances', { automationId: 'recebe-msg', name: 'Clínica São João' })).json.id, 'clinica-sao-joao-2');
-  assert.equal((await c.call('POST', '/api/instances', { automationId: 'recebe-msg', name: 'x', id: 'clinica-sao-joao' })).status, 409);
-  assert.equal((await c.call('POST', '/api/instances', { automationId: 'so-manual', name: 'Manual' })).json.webhookPath, null);
-
-  const id = 'clinica-sao-joao';
-  assert.equal((await c.call('PATCH', `/api/instances/${id}`, { scheduleCron: 'invalido' })).status, 400);
-  const patched = (await c.call('PATCH', `/api/instances/${id}`, { name: 'Novo nome', scheduleCron: '', config: { modo: 'a', limite: 5 } })).json;
-  assert.equal(patched.name, 'Novo nome');
-  assert.equal(patched.scheduleCron, null);
-  assert.equal((await c.call('POST', `/api/instances/${id}/enable`)).json.enabled, true);
-  assert.equal((await c.call('POST', `/api/instances/${id}/disable`)).json.enabled, false);
-  const tok = created.json.webhookPath;
-  assert.notEqual((await c.call('POST', `/api/instances/${id}/rotate-token`)).json.webhookPath, tok);
-
-  const run = await c.call('POST', `/api/instances/${id}/run`, { input: { messageId: 'm1' } });
-  assert.equal(run.status, 202);
-  const dup = await c.call('POST', `/api/instances/${id}/run`, { input: { messageId: 'm2' } });
-  assert.equal(dup.status, 409);
-  assert.equal(dup.json.runId, run.json.runId);
-  assert.equal((await c.call('POST', `/api/instances/${id}/run`, { input: {} })).status, 400, 'entrada inválida (messageId)');
-  for (let i = 0; i < 100 && t.platform.runs.get(run.json.runId)!.status !== 'ok'; i++) await new Promise((r) => setTimeout(r, 10));
-  assert.equal(t.platform.runs.get(run.json.runId)!.trigger, 'manual');
-
-  assert.equal((await c.call('DELETE', `/api/instances/${id}`)).status, 200);
-  assert.equal((await c.call('GET', `/api/instances/${id}`)).status, 404);
-  assert.equal((await c.call('GET', '/api/instances?automation=so-manual')).json.items.length, 1);
-  await t.close();
-});
-
-test('conexões: nunca devolvem segredos; mesclam ao editar; recusam apagar em uso; sem chave mestra dá 503', async () => {
-  const t = await boot();
-  const c = await withUser(t);
-  const created = await c.call('POST', '/api/connections', { system: 'InfiniteCRM', name: 'CRM da Clínica X', secrets: { token: 'pn_segredo_muito_secreto' }, config: { baseUrl: 'https://crm.test' } });
-  assert.equal(created.status, 201);
-  assert.equal(created.json.id, 'infinitecrm-crm-da-clinica-x');
-  assert.equal(created.json.system, 'infinitecrm');
-  assert.deepEqual(created.json.secretKeys, ['token']);
-  assert.ok(!created.text.includes('pn_segredo_muito_secreto'));
-  assert.equal((await c.call('POST', '/api/connections', { system: 's', name: 'sem segredos', secrets: {} })).status, 400);
-  assert.equal((await c.call('POST', '/api/connections', { system: 's', name: 'n', secrets: { 'ruim nome': 'x' } })).status, 400);
-
-  const list = await c.call('GET', '/api/connections');
-  assert.ok(!list.text.includes('pn_segredo_muito_secreto'));
-  assert.equal(list.json.keyConfigured, true);
-
-  const id = created.json.id;
-  const p = await c.call('PATCH', `/api/connections/${id}`, { name: 'Renomeada', secrets: { extra: 'novo-valor-123', token: '' } });
-  assert.deepEqual(p.json.secretKeys.sort(), ['extra', 'token']);
-  assert.equal(t.platform.connections.get(id)!.secrets.token, 'pn_segredo_muito_secreto', 'valor vazio = não altera');
-
-  t.platform.instances.create({ id: 'usa', automationId: 'recebe-msg', name: 'U', connections: { crm: id } });
-  assert.deepEqual((await c.call('GET', '/api/connections')).json.items[0].usedBy, ['usa']);
-  assert.equal((await c.call('DELETE', `/api/connections/${id}`)).status, 409);
-  t.platform.instances.delete('usa');
-  assert.equal((await c.call('DELETE', `/api/connections/${id}`)).status, 200);
-  assert.equal((await c.call('DELETE', `/api/connections/${id}`)).status, 404);
-  await t.close();
-
-  const semChave = await boot({ secretKey: '' });
-  const c2 = await withUser(semChave);
-  assert.equal((await c2.call('GET', '/api/connections')).json.keyConfigured, false);
-  const r = await c2.call('POST', '/api/connections', { system: 'feegow', name: 'FG', secrets: { token: 'abcdef-123456' } });
-  assert.equal(r.status, 503);
-  assert.match(r.json.error, /APP_SECRET_KEY/);
-  await semChave.close();
-});
-
-test('entrada: lista com prévia do payload, detalhe completo, filtro por status', async () => {
-  const t = await boot();
-  const c = await withUser(t);
-  t.platform.instances.create({ id: 'in1', automationId: 'recebe-msg', name: 'Entrada 1', enabled: true });
-  const a = t.platform.inbox.enqueue({ instanceId: 'in1', idempotencyKey: 'a', payload: { messageId: 'a', texto: 'x'.repeat(1000) } });
-  t.platform.inbox.enqueue({ instanceId: 'in1', idempotencyKey: 'b', payload: { messageId: 'b' }, status: 'ignored', reason: 'Instância desligada' });
-  const list = (await c.call('GET', '/api/inbox')).json;
-  assert.equal(list.total, 2);
-  assert.equal(list.items[0].instanceName, 'Entrada 1');
-  assert.ok(list.items[1].payloadPreview.length <= 301);
-  assert.equal(list.items[1].payload, undefined);
-  assert.equal((await c.call('GET', '/api/inbox?status=ignored')).json.items.length, 1);
-  assert.equal((await c.call('GET', `/api/inbox/${a.id}`)).json.payload.texto.length, 1000);
-  assert.equal((await c.call('GET', '/api/inbox/9999')).status, 404);
+  assert.deepEqual(a.webhooks, ['/webhook/recebe-msg', '/webhook/recebe-msg-antigo']);
+  assert.equal(a.version, '2.1.0');
+  assert.equal(a.lastRun, null);
   await t.close();
 });
 
 test('interface: index.html nas rotas da SPA, assets com cache longo, 404 para asset inexistente, sem path traversal, cabeçalhos de segurança', async () => {
   const t = await boot();
   const c = t.client();
-  for (const p of ['/', '/execucoes/abc', '/instancias']) {
+  for (const p of ['/', '/execucoes/abc', '/automacoes/123']) {
     const r = await c.call('GET', p);
     assert.equal(r.status, 200, p);
     assert.match(r.headers.get('content-type')!, /text\/html/);
@@ -497,12 +322,12 @@ test('interface: index.html nas rotas da SPA, assets com cache longo, 404 para a
     assert.ok(r.status === 200 ? r.text.includes('<div id=root>') : [403, 404].includes(r.status), `${evil} -> ${r.status}`);
   }
   assert.equal((await c.call('GET', '/%00')).status, 400);
-  assert.equal((await c.call('GET', '/api/nao-existe')).status, 401, 'API desconhecida sem sessão: 401');
+  assert.equal((await c.call('GET', '/api/nao-existe')).status, 401, 'API desconhecida sem login: 401');
   const h = (await c.call('GET', '/')).headers;
   assert.equal(h.get('x-content-type-options'), 'nosniff');
   assert.equal(h.get('x-frame-options'), 'DENY');
   assert.match(h.get('content-security-policy')!, /default-src 'self'/);
-  // rotas legadas e /health continuam funcionando ao lado da interface
+  // /health e os webhooks continuam funcionando ao lado do painel
   assert.equal((await c.call('GET', '/health')).status, 200);
   assert.equal((await c.call('POST', '/sync', {})).status, 401);
   await t.close();

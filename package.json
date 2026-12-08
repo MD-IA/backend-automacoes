@@ -2,7 +2,7 @@
   "name": "sincronizacao-de-contatos-crm",
   "version": "0.1.0",
   "private": true,
-  "description": "Plataforma de automações (agendamento, webhooks, logs pesquisáveis de 30 dias). Primeira automação: sincronizar pacientes de prontuários para o InfiniteCRM",
+  "description": "Hub de automações: recebe os webhooks do Painel de Automações (Supabase), executa e guarda logs pesquisáveis de 30 dias",
   "type": "module",
   "engines": {
     "node": ">=22.13"
@@ -14,10 +14,8 @@
     "typecheck": "tsc --noEmit",
     "sync": "tsx src/cli.ts",
     "test": "CRM_DELAY_MS=0 tsx --test test/*.test.ts",
-    "ctl": "tsx src/ctl.ts",
-    "demo": "tsx scripts/demo.ts",
-    "build:web": "npm --prefix web run build",
-    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix painel run build",
+    "dev:web": "npm --prefix painel run dev",
     "build:all": "npm run build && npm run build:web"
   },
   "devDependencies": {
@@ -26,7 +24,6 @@
     "typescript": "^5.7.0"
   },
   "dependencies": {
-    "cron-parser": "^5.10.7",
     "zod": "^4.6.7"
   }
 }

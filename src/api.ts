@@ -1,38 +1,16 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { z } from 'zod';
 import { config } from './config.js';
-import { slugify, uniqueId, validateInstanceInput } from './platform/admin.js';
-import { LoginLimiter, type Session } from './platform/auth.js';
-import { ValidationError, type AutomationDef } from './platform/automation.js';
-import { ConflictError } from './platform/engine.js';
+import type { PainelUser } from './integrations/painel.js';
 import type { Platform } from './platform/platform.js';
-import type { EventLevel, Instance, ItemRow, ItemStatus, RunFilter, RunRow, RunStatus, TriggerType } from './platform/stores.js';
-import { clientIp, HttpFail, isHttps, parseCookies, readJson, safeEqual, send } from './server-util.js';
+import type { EventLevel, ItemRow, ItemStatus, RunFilter, RunRow, RunStatus, TriggerType } from './platform/stores.js';
+import { HttpFail, send } from './server-util.js';
 
-const COOKIE = 'sid';
-const COOKIE_MAX_AGE = 7 * 86400;
 const RUN_STATUSES: RunStatus[] = ['queued', 'running', 'ok', 'partial', 'ignored', 'failed', 'cancelled', 'interrupted'];
-const TRIGGERS: TriggerType[] = ['webhook', 'schedule', 'manual', 'inbox', 'api'];
+const TRIGGERS: TriggerType[] = ['webhook', 'schedule', 'manual', 'api'];
 
 export interface ApiDeps {
   platform: Platform;
-  limiter: LoginLimiter;
 }
-
-type Body = Record<string, unknown>;
-const obj = (v: unknown, what = 'Corpo'): Body => {
-  if (v && typeof v === 'object' && !Array.isArray(v)) return v as Body;
-  throw new HttpFail(400, `${what} precisa ser um objeto JSON`);
-};
-const str = (v: unknown, name: string, { required = false, max = 200 } = {}): string | undefined => {
-  if (v === undefined || v === null || v === '') {
-    if (required) throw new HttpFail(400, `${name} é obrigatório`);
-    return undefined;
-  }
-  if (typeof v !== 'string') throw new HttpFail(400, `${name} precisa ser texto`);
-  if (v.length > max) throw new HttpFail(400, `${name} é longo demais`);
-  return v.trim();
-};
 
 /** Fuso → deslocamento em segundos em relação ao UTC (para agrupar por dia). */
 export function tzOffsetSeconds(tz: string, at = Date.now()): number {
@@ -58,21 +36,13 @@ const csvCell = (v: unknown): string => {
   return /[",\n\r;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 
-function schemaOf(schema: z.ZodType | undefined, secrets: string[] = []): unknown {
-  if (!schema) return null;
-  try {
-    const js = z.toJSONSchema(schema, { unrepresentable: 'any', io: 'input' }) as Record<string, unknown> & { properties?: Record<string, Record<string, unknown>> };
-    delete js.$schema;
-    for (const k of secrets) if (js.properties?.[k]) js.properties[k]['x-secret'] = true;
-    return js;
-  } catch {
-    return null;
-  }
-}
-
+/**
+ * API usada pelo painel para mostrar as execuções. Autenticação: o mesmo login do painel (Supabase Auth),
+ * enviado como `Authorization: Bearer <access_token>`. Não há usuários nem sessões no hub.
+ */
 export async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL, deps: ApiDeps): Promise<void> {
-  const { platform, limiter } = deps;
-  const { auth, runs, instances, connections, registry, engine, inbox } = platform;
+  const { platform } = deps;
+  const { runs, registry, engine } = platform;
   const path = url.pathname.replace(/\/+$/, '');
   const method = req.method ?? 'GET';
   const q = url.searchParams;
@@ -85,52 +55,15 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   };
   const optNum = (name: string) => (q.get(name) ? num(name, 0, 0, Number.MAX_SAFE_INTEGER) : undefined); // datas em ms passam de 100 mil
 
-  // ───────── públicas ─────────
-  if (method === 'GET' && path === '/api/status') return send(res, 200, { hasUsers: auth.hasUsers() });
+  const user = await authenticate(req, platform);
 
-  if (method === 'POST' && path === '/api/login') {
-    const b = obj(await readJson(req, 10_000));
-    const username = str(b.username, 'Usuário', { required: true, max: 64 })!;
-    const password = typeof b.password === 'string' ? b.password : '';
-    if (!password) throw new HttpFail(400, 'Senha é obrigatória');
-    const ip = clientIp(req);
-    const wait = limiter.retryAfter(ip, username);
-    if (wait > 0) throw new HttpFail(429, `Muitas tentativas. Tente de novo em ${Math.ceil(wait / 60)} min.`, { retryAfter: wait });
-    if (!auth.hasUsers()) throw new HttpFail(409, 'Nenhum usuário cadastrado. Crie o primeiro na VPS: ctl user:add --username=seu-usuario', { setup: true });
-    const user = await auth.verifyLogin(username, password);
-    if (!user) {
-      limiter.fail(ip, username);
-      throw new HttpFail(401, 'Usuário ou senha inválidos');
-    }
-    limiter.success(ip, username);
-    const s = auth.createSession(user.id, { ip, userAgent: String(req.headers['user-agent'] ?? '') });
-    return send(res, 200, { user: { id: user.id, username: user.username }, csrf: s.csrf }, { 'set-cookie': `${COOKIE}=${s.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE}${isHttps(req) ? '; Secure' : ''}` });
-  }
-
-  // ───────── autenticação ─────────
-  const token = parseCookies(req.headers.cookie)[COOKIE];
-  const session: Session | null = auth.getSession(token);
-  if (!session) throw new HttpFail(401, 'Sessão expirada ou ausente');
-  if (method !== 'GET' && method !== 'HEAD') {
-    const origin = req.headers.origin;
-    if (origin && new URL(origin).host !== req.headers.host) throw new HttpFail(403, 'Origem não permitida');
-    if (!safeEqual(String(req.headers['x-csrf-token'] ?? ''), session.csrf)) throw new HttpFail(403, 'Token CSRF inválido');
-  }
-  const user = session.user;
-
-  const instanceName = new Map<string, string>();
-  const nameOfInstance = (id: string | null) => {
-    if (!id) return null;
-    if (!instanceName.has(id)) instanceName.set(id, instances.get(id)?.name ?? id);
-    return instanceName.get(id)!;
-  };
   const summary = (r: RunRow) => ({
     id: r.id,
     automationId: r.automationId,
     automationName: registry.get(r.automationId)?.name ?? r.automationId,
-    instanceId: r.instanceId,
-    instanceName: nameOfInstance(r.instanceId),
+    /** conta_id do painel */
     scope: r.scope,
+    painelAutomationId: (r.input as { automation_id?: string } | null)?.automation_id ?? null,
     trigger: r.trigger,
     status: r.status,
     createdAt: r.createdAt,
@@ -143,60 +76,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     error: r.error,
     progress: r.progress,
   });
-  const instanceView = (i: Instance) => {
-    const def = registry.get(i.automationId);
-    const last = runs.lastRun({ instanceId: i.id });
-    return {
-      id: i.id,
-      automationId: i.automationId,
-      automationName: def?.name ?? i.automationId,
-      name: i.name,
-      scope: i.scope,
-      enabled: i.enabled,
-      config: i.config,
-      connections: i.connections,
-      scheduleCron: i.scheduleCron,
-      scheduleTz: i.scheduleTz,
-      nextRunAt: i.enabled && i.scheduleCron ? i.nextRunAt : null,
-      createdAt: i.createdAt,
-      updatedAt: i.updatedAt,
-      lastRun: last ? summary(last) : null,
-      inbound: !!def?.triggers?.inbound,
-      webhookPath: def?.triggers?.inbound ? `/hooks/${i.id}/${i.webhookToken}` : null,
-    };
-  };
   const mustRun = (id: string): RunRow => runs.get(id) ?? (() => { throw new HttpFail(404, 'Execução não encontrada'); })();
-  const mustInstance = (id: string): Instance => instances.get(id) ?? (() => { throw new HttpFail(404, 'Instância não encontrada'); })();
-  const mustDef = (id: string): AutomationDef => registry.get(id) ?? (() => { throw new HttpFail(400, `Automação "${id}" não existe`); })();
-  const guard = <T>(fn: () => T): T => {
-    try {
-      return fn();
-    } catch (e) {
-      if (e instanceof ValidationError) throw new HttpFail(400, e.message);
-      throw e;
-    }
-  };
 
-  // ───────── sessão ─────────
-  if (method === 'GET' && path === '/api/me') return send(res, 200, { user: { id: user.id, username: user.username }, csrf: session.csrf, timezone: config.appTimezone, retentionDays: platform.retentionDays });
-  if (method === 'POST' && path === '/api/logout') {
-    auth.destroySession(token);
-    return send(res, 200, { ok: true }, { 'set-cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
-  }
-  if (method === 'POST' && path === '/api/me/password') {
-    const b = obj(await readJson(req, 10_000));
-    const ok = typeof b.current === 'string' && (await auth.verifyLogin(user.username, b.current));
-    if (!ok) throw new HttpFail(400, 'Senha atual incorreta');
-    try {
-      await auth.setPassword(user.id, String(b.next ?? ''));
-    } catch (e) {
-      throw new HttpFail(400, e instanceof Error ? e.message : 'Senha inválida');
-    }
-    const s = auth.createSession(user.id, { ip: clientIp(req), userAgent: String(req.headers['user-agent'] ?? '') }); // a troca derruba as outras sessões
-    return send(res, 200, { ok: true, csrf: s.csrf }, { 'set-cookie': `${COOKIE}=${s.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE}${isHttps(req) ? '; Secure' : ''}` });
-  }
+  if (method === 'GET' && path === '/api/me') return send(res, 200, { user, timezone: config.appTimezone, retentionDays: platform.retentionDays });
 
-  // ───────── painel ─────────
+  // ───────── visão geral ─────────
   if (method === 'GET' && path === '/api/overview') {
     const now = Date.now();
     const DAY = 86_400_000;
@@ -214,17 +98,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       const last = runs.lastRun({ automationId: def.id });
       const c7 = runs.statusCounts(now - 7 * DAY, def.id);
       const decided = (c7.ok ?? 0) + (c7.partial ?? 0) + (c7.failed ?? 0);
-      const insts = instances.list({ automationId: def.id });
-      const next = insts.filter((i) => i.enabled && i.scheduleCron && i.nextRunAt).map((i) => i.nextRunAt!);
-      return {
-        id: def.id,
-        name: def.name,
-        lastRun: last ? summary(last) : null,
-        successRate7d: decided ? (c7.ok ?? 0) / decided : null,
-        runs7d: decided,
-        instances: { total: insts.length, enabled: insts.filter((i) => i.enabled).length },
-        nextRunAt: next.length ? Math.min(...next) : null,
-      };
+      return { id: def.id, name: def.name, lastRun: last ? summary(last) : null, successRate7d: decided ? (c7.ok ?? 0) / decided : null, runs7d: decided };
     });
     return send(res, 200, {
       now,
@@ -233,11 +107,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       running: runs.list({ status: ['running', 'queued'], limit: 20 }).map(summary),
       attention: runs.list({ status: ['failed', 'partial', 'interrupted'], since: now - DAY, limit: 8 }).map(summary),
       automations,
-      inbox: inbox.counts(now - DAY),
     });
   }
 
-  // ───────── automações ─────────
+  // ───────── automações do hub (o que existe para cadastrar no painel) ─────────
   if (method === 'GET' && path === '/api/automations') {
     return send(res, 200, {
       items: registry.list().map((d) => ({
@@ -245,113 +118,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         name: d.name,
         description: d.description ?? null,
         version: d.version,
-        inputSchema: schemaOf(d.input, d.secretInputs),
-        configSchema: schemaOf(d.config),
-        connections: d.connections ?? {},
-        triggers: { schedule: !!d.triggers?.schedule, inbound: !!d.triggers?.inbound, webhooks: (d.triggers?.webhooks ?? []).map((w) => w.path) },
-        instances: instances.list({ automationId: d.id }).length,
+        webhooks: (d.webhooks ?? []).map((w) => `/webhook/${w.path}`),
         lastRun: (() => { const r = runs.lastRun({ automationId: d.id }); return r ? summary(r) : null; })(),
       })),
     });
-  }
-
-  // ───────── instâncias ─────────
-  if (path === '/api/instances') {
-    if (method === 'GET') return send(res, 200, { items: instances.list({ automationId: q.get('automation') ?? undefined }).map(instanceView) });
-    if (method === 'POST') {
-      const b = obj(await readJson(req));
-      const def = mustDef(str(b.automationId, 'automationId', { required: true })!);
-      const name = str(b.name, 'Nome', { required: true, max: 120 })!;
-      const id = str(b.id, 'id', { max: 63 }) ?? uniqueId(slugify(name), (x) => !!instances.get(x));
-      if (instances.get(id)) throw new HttpFail(409, `Já existe uma instância com o id "${id}"`);
-      const cfg = b.config === undefined ? {} : obj(b.config, 'config');
-      const conns = b.connections === undefined ? {} : (obj(b.connections, 'connections') as Record<string, string>);
-      const cron = str(b.scheduleCron, 'scheduleCron');
-      const tz = str(b.scheduleTz, 'scheduleTz') ?? config.appTimezone;
-      guard(() => validateInstanceInput(platform, def, { config: cfg, connections: conns, scheduleCron: cron, scheduleTz: tz }));
-      try {
-        const inst = instances.create({ id, automationId: def.id, name, scope: str(b.scope, 'scope', { max: 80 }), config: cfg, connections: conns, scheduleCron: cron, scheduleTz: tz, enabled: b.enabled === true });
-        return send(res, 201, instanceView(inst));
-      } catch (e) {
-        throw new HttpFail(400, e instanceof Error ? e.message : 'Instância inválida');
-      }
-    }
-  }
-  const im = /^\/api\/instances\/([^/]+)(?:\/(enable|disable|rotate-token|run))?$/.exec(path);
-  if (im) {
-    const id = decodeURIComponent(im[1]!);
-    const action = im[2];
-    const inst = mustInstance(id);
-    const def = mustDef(inst.automationId);
-    if (!action && method === 'GET') return send(res, 200, instanceView(inst));
-    if (!action && method === 'PATCH') {
-      const b = obj(await readJson(req));
-      const patch: Parameters<typeof instances.update>[1] = {};
-      if (b.name !== undefined) patch.name = str(b.name, 'Nome', { required: true, max: 120 })!;
-      if (b.scope !== undefined) patch.scope = str(b.scope, 'scope', { max: 80 }) ?? null;
-      if (b.config !== undefined) patch.config = obj(b.config, 'config');
-      if (b.connections !== undefined) patch.connections = obj(b.connections, 'connections') as Record<string, string>;
-      if (b.scheduleTz !== undefined) patch.scheduleTz = str(b.scheduleTz, 'scheduleTz', { required: true })!;
-      if (b.scheduleCron !== undefined) patch.scheduleCron = str(b.scheduleCron, 'scheduleCron') ?? null;
-      if (b.enabled !== undefined) patch.enabled = b.enabled === true;
-      const merged = { config: patch.config ?? inst.config, connections: patch.connections ?? inst.connections, scheduleCron: patch.scheduleCron === undefined ? inst.scheduleCron : patch.scheduleCron, scheduleTz: patch.scheduleTz ?? inst.scheduleTz };
-      guard(() => validateInstanceInput(platform, def, merged));
-      return send(res, 200, instanceView(instances.update(id, patch)));
-    }
-    if (!action && method === 'DELETE') {
-      instances.delete(id);
-      return send(res, 200, { ok: true });
-    }
-    if ((action === 'enable' || action === 'disable') && method === 'POST') return send(res, 200, instanceView(instances.setEnabled(id, action === 'enable')));
-    if (action === 'rotate-token' && method === 'POST') return send(res, 200, instanceView(instances.rotateToken(id)));
-    if (action === 'run' && method === 'POST') {
-      const b = obj(await readJson(req));
-      try {
-        const { run } = engine.start({ automationId: inst.automationId, instanceId: id, trigger: 'manual', input: b.input === undefined ? {} : obj(b.input, 'input') });
-        return send(res, 202, { runId: run.id });
-      } catch (e) {
-        if (e instanceof ConflictError) throw new HttpFail(409, 'Já existe uma execução em andamento desta instância', { runId: e.runId });
-        if (e instanceof ValidationError) throw new HttpFail(400, e.message);
-        throw e;
-      }
-    }
-  }
-
-  // ───────── conexões ─────────
-  if (path === '/api/connections') {
-    if (method === 'GET') return send(res, 200, { items: connections.list().map((c) => ({ ...c, usedBy: connections.usedBy(c.id) })), keyConfigured: connections.hasKey });
-    if (method === 'POST') {
-      const b = obj(await readJson(req));
-      const name = str(b.name, 'Nome', { required: true, max: 120 })!;
-      const system = str(b.system, 'Sistema', { required: true, max: 40 })!.toLowerCase();
-      const id = str(b.id, 'id', { max: 63 }) ?? uniqueId(slugify(`${system}-${name}`), (x) => !!connections.getPublic(x));
-      const secrets = cleanSecrets(b.secrets);
-      if (!Object.keys(secrets).length) throw new HttpFail(400, 'Informe ao menos um segredo (ex.: token)');
-      try {
-        return send(res, 201, connections.create({ id, system, name, secrets, config: b.config === undefined ? {} : obj(b.config, 'config') }));
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : 'Conexão inválida';
-        throw new HttpFail(/APP_SECRET_KEY/.test(msg) ? 503 : /UNIQUE|constraint/i.test(msg) ? 409 : 400, /UNIQUE|constraint/i.test(msg) ? `Já existe uma conexão com o id "${id}"` : msg);
-      }
-    }
-  }
-  const cm = /^\/api\/connections\/([^/]+)$/.exec(path);
-  if (cm) {
-    const id = decodeURIComponent(cm[1]!);
-    if (!connections.getPublic(id)) throw new HttpFail(404, 'Conexão não encontrada');
-    if (method === 'PATCH') {
-      const b = obj(await readJson(req));
-      const secrets = b.secrets === undefined ? undefined : cleanSecrets(b.secrets);
-      return send(res, 200, connections.update(id, { name: b.name === undefined ? undefined : str(b.name, 'Nome', { required: true, max: 120 }), secrets, config: b.config === undefined ? undefined : obj(b.config, 'config') }));
-    }
-    if (method === 'DELETE') {
-      try {
-        connections.delete(id);
-        return send(res, 200, { ok: true });
-      } catch (e) {
-        throw new HttpFail(409, e instanceof Error ? e.message : 'Conexão em uso');
-      }
-    }
   }
 
   // ───────── execuções ─────────
@@ -362,7 +132,6 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     if (trigger && !TRIGGERS.includes(trigger)) throw new HttpFail(400, 'trigger inválido');
     const filter: RunFilter = {
       automationId: q.get('automation') ?? undefined,
-      instanceId: q.get('instance') ?? undefined,
       scope: q.get('scope') ?? undefined,
       status: statuses.length ? statuses : undefined,
       trigger,
@@ -380,7 +149,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const sub = rm[2];
     if (!sub && method === 'GET') {
       const def = registry.get(run.automationId);
-      return send(res, 200, { ...summary(run), automationVersion: run.automationVersion, input: run.input, result: run.summary, parentRunId: run.parentRunId, eventCounts: runs.eventCounts(run.id), inbound: !!def?.triggers?.inbound, live: engine.isRunning(run.id) });
+      return send(res, 200, { ...summary(run), automationName: def?.name ?? run.automationId, automationVersion: run.automationVersion, input: run.input, result: run.summary, parentRunId: run.parentRunId, eventCounts: runs.eventCounts(run.id), live: engine.isRunning(run.id) });
     }
     if (sub === 'events' && method === 'GET') {
       const level = (q.get('level') ?? undefined) as EventLevel | undefined;
@@ -429,34 +198,19 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     return send(res, 200, { items: withRun(runs.searchEvents(text, { ...common, level: (q.get('level') ?? undefined) as EventLevel | undefined })) });
   }
 
-  // ───────── entrada (webhooks recebidos) ─────────
-  if (method === 'GET' && path === '/api/inbox') {
-    const f = { instanceId: q.get('instance') ?? undefined, status: (q.get('status') ?? undefined) as 'pending' | undefined };
-    const limit = num('limit', 50, 1, 200);
-    const items = inbox.list({ ...f, limit, offset: num('offset', 0) }).map((r) => {
-      const raw = JSON.stringify(r.payload ?? null);
-      return { ...r, payload: undefined, payloadPreview: raw.length > 300 ? raw.slice(0, 300) + '…' : raw, instanceName: nameOfInstance(r.instanceId) };
-    });
-    return send(res, 200, { items, total: inbox.count(f), limit });
-  }
-  const ibm = /^\/api\/inbox\/(\d+)$/.exec(path);
-  if (ibm && method === 'GET') {
-    const row = inbox.get(Number(ibm[1]));
-    if (!row) throw new HttpFail(404, 'Entrada não encontrada');
-    return send(res, 200, { ...row, instanceName: nameOfInstance(row.instanceId) });
-  }
-
   throw new HttpFail(404, 'Rota da API não encontrada');
 }
 
-function cleanSecrets(v: unknown): Record<string, string> {
-  if (v === undefined || v === null) return {};
-  const o = obj(v, 'secrets');
-  const out: Record<string, string> = {};
-  for (const [k, val] of Object.entries(o)) {
-    if (!/^[a-zA-Z0-9_.-]{1,40}$/.test(k)) throw new HttpFail(400, `Nome de segredo inválido: "${k}"`);
-    if (typeof val !== 'string') throw new HttpFail(400, `Segredo "${k}" precisa ser texto`);
-    if (val.trim() !== '') out[k] = val.trim(); // vazio = "não alterar"
+async function authenticate(req: IncomingMessage, platform: Platform): Promise<PainelUser> {
+  if (!platform.painel) throw new HttpFail(503, 'O hub não está ligado ao Supabase do painel (PAINEL_SUPABASE_URL e PAINEL_SUPABASE_SERVICE_KEY)');
+  const m = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization ?? ''));
+  if (!m) throw new HttpFail(401, 'Faça login no painel');
+  let user: PainelUser | null;
+  try {
+    user = await platform.painel.verifyUser(m[1]!.trim());
+  } catch {
+    throw new HttpFail(503, 'Não foi possível confirmar o login no Supabase do painel. Tente de novo.');
   }
-  return out;
+  if (!user) throw new HttpFail(401, 'Sessão expirada: faça login de novo');
+  return user;
 }

@@ -12,7 +12,8 @@ export class Registry {
     if (!ID.test(def.id)) throw new Error(`id de automação inválido: "${def.id}" (minúsculas, números e hífen)`);
     if (this.map.has(def.id)) throw new Error(`Automação duplicada: "${def.id}"`);
     if (typeof def.run !== 'function') throw new Error(`Automação "${def.id}" sem função run`);
-    for (const r of def.triggers?.webhooks ?? []) {
+    if (!def.webhooks?.length) throw new Error(`Automação "${def.id}" sem webhooks: o painel não teria como chamá-la`);
+    for (const r of def.webhooks) {
       const owner = this.webhookRoute(r.path);
       if (owner) throw new Error(`Rota de webhook "${r.path}" já usada pela automação "${owner.def.id}"`);
     }
@@ -29,7 +30,7 @@ export class Registry {
 
   webhookRoute(path: string): { def: AutomationDef; route: WebhookRoute } | undefined {
     for (const def of this.map.values()) {
-      const route = def.triggers?.webhooks?.find((r) => r.path === path);
+      const route = def.webhooks?.find((r) => r.path === path);
       if (route) return { def, route };
     }
     return undefined;
