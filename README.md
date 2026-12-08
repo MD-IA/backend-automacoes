@@ -92,10 +92,14 @@ Mudanças **intencionais** (todas cobertas por teste):
 7. **Tokens com `trim()`** (o do Feegow chega com `\t` no começo; o header do n8n tinha um espaço no nome).
 8. **Falha de busca nunca vira "sucesso com zero"**: se todas as janelas do Amplimed falham (token ruim) o job falha.
 9. **Webhook com segredo** (`x-webhook-secret`); o do n8n era aberto e recebe os tokens no corpo.
-10. **Pausa de 2 s também após erro** no CRM (no n8n o ramo de erro pulava a espera).
+10. **Ritmo respeitado também após erro** no CRM (no n8n o ramo de erro pulava a espera).
+11. **Só envia o que mudou**: cada execução compara com o que já foi enviado a este CRM (hash por paciente) e manda só novos e
+    alterados (mais uma revalidação semanal). Os nunca enviados vão primeiro, então uma execução interrompida é retomada pela próxima.
+12. **Intervalo de 0,5 s com ritmo adaptativo** (antes: 2 s fixos): desacelera sozinho em 429/5xx e volta a acelerar quando o CRM se recupera.
+13. **Para na hora com token recusado** (401/403) e após 25 falhas seguidas, em vez de percorrer a base inteira errando.
 
-Mantido igual: pausa de 2 s entre contatos, tudo é buscado **antes** de enviar, o CRM recebe o telefone do mesmo jeito,
-`upsertFields`/`getIfExists` de cada prontuário, e o upsert reenvia todo mundo a cada execução (idempotente).
+Mantido igual: tudo é buscado **antes** de enviar, o CRM recebe o telefone do mesmo jeito, `upsertFields`/`getIfExists` de cada
+prontuário, e o upsert é idempotente (reenviar não duplica). Para forçar reenvio de todos: `"full": true` na entrada.
 
 ## Rodando
 
@@ -155,17 +159,22 @@ curl -X POST https://<seu-dominio>/sync -H 'x-webhook-secret: <segredo>' -H 'con
 
 ## Atenção operacional
 
-- **Precisa de processo persistente** (VPS/container). Com 2 s por contato, 2.000 pacientes ≈ 67 min e 5.000 ≈ 2,8 h:
-  não cabe em função serverless (Vercel/Edge Function) sem reescrever em etapas com estado externo. As execuções ficam gravadas no banco (volume `/data`): se o processo reiniciar, o que estava rodando vira `interrompido` e o Painel pode disparar de novo (o upsert é idempotente). Rode **uma única instância**.
-- **Os logs mostram os dados completos dos pacientes** (nome, telefone, CPF), por decisão do projeto, para facilitar achar erros.
-  Por isso: a interface exigirá login, o acesso à VPS deve ser restrito e tudo expira em 30 dias. **Tokens e senhas são sempre censurados.**
+- **Precisa de processo persistente** (VPS/container). A primeira sincronização de uma clínica envia todos (a 0,5 s por contato,
+  5.000 pacientes ≈ 42 min); as seguintes só o que mudou (minutos). As execuções ficam gravadas no banco (volume `/data`): se o processo
+  reiniciar, o que estava rodando vira `interrompido` e a próxima execução continua de onde parou. Rode **uma única instância** do servidor
+  (o `ctl run` pode rodar ao lado: a trava de concorrência fica no banco).
+- **Os logs mostram os dados completos dos pacientes** (nome, telefone, CPF) para admin e operador, para facilitar achar erros;
+  o perfil `viewer` vê tudo mascarado. Login com MFA opcional, auditoria de acesso e exportação, e tudo expira em 30 dias.
+  A prévia (`dry_run`) é sempre mascarada. **Tokens e senhas são sempre censurados.**
 - Os exports do n8n trazem **tokens e dados reais de pacientes** (`pinData`). Não versione (o `.gitignore` já bloqueia `*.n8n.json`).
 
 ## Deploy na VPS
 
 Guia passo a passo para quem só tem acesso ao terminal da VPS: **[DEPLOY.md](DEPLOY.md)**.
 Resumo: `git clone …` → `bash deploy/setup.sh sync.seudominio.com.br` (instala Docker, gera o segredo, sobe com HTTPS automático via Caddy).
-Atualizar: `git pull && docker compose up -d --build` (o `SIGTERM` deixa o job parar após o contato atual).
+Atualizar: `git pull && docker compose up -d --build` (o `SIGTERM` dá 5 s às execuções; as longas são interrompidas e retomadas pela próxima).
+CI (GitHub Actions): testes em Node 22 e 24, build da interface, `npm audit` e imagem Docker com teste de fumaça; na branch principal a imagem
+vai para o GHCR (`ghcr.io/md-ia/backend-automacoes:<commit>`).
 
 ## Adicionando um prontuário
 

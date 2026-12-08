@@ -10,6 +10,47 @@
 
 ---
 
+## 0. Status das correções (atualizado após a implementação)
+
+Todos os achados de severidade crítica, alta e média foram corrigidos no código, com testes. Os de baixa severidade também,
+exceto três itens deliberadamente adiados (marcados ⏭). Suíte: **138 testes** passando em **Node 22 e Node 24**; imagem Docker
+validada rodando com sistema de arquivos só-leitura e sem capacidades.
+
+| ID | Status | O que foi feito |
+|---|:-:|---|
+| E1 | ✅ | **Sincronização incremental**: cada paciente tem um *fingerprint* (hash do payload) por clínica+CRM; só vai ao CRM o que é novo ou mudou, e o que não é reenviado há 7 dias (revalidação). Os nunca enviados/mais antigos vão **primeiro**, então uma execução interrompida é retomada pela seguinte. Intervalo mínimo **2 s → 0,5 s** com ritmo adaptativo (AIMD): dobra em 429/5xx/erro de rede, volta a acelerar com sucessos. `full=true` força reenvio total. |
+| E2 | ✅ | Erros de banco no fim da execução, nos timers do agendador, da fila e da manutenção são capturados; `done` nunca rejeita; `unhandledRejection` só registra; `uncaughtException` desliga com graça e sai com código 1 (o Docker reinicia). |
+| E3 | ✅ | Trava e vaga só são liberadas quando o código da automação **realmente** termina (aviso após 30 s); `ctx.sleep` sem vazamento de *listener*. |
+| E4 | ✅ | Trava de concorrência **no banco** (`createExclusive` em `BEGIN IMMEDIATE`), com dono (`host:pid:aleatório`) e *heartbeat* a cada 10 s. Servidor e `ctl run` respeitam a mesma trava; execução cujo dono morreu é recolhida em até ~90 s. Cancelar funciona entre processos (`cancel_requested`). `ctl run` trata Ctrl+C. |
+| E5 | ✅ | *Fail-fast* em 401/403 do CRM (execução termina como **falhou** com o motivo); *circuit breaker* após 25 falhas seguidas (`CRM_MAX_CONSECUTIVE_FAILURES`); *full jitter* no backoff. |
+| E6 | ✅ | Carência de 5 s no desligamento antes de abortar; execução `interrupted` volta para a fila **sem gastar tentativa**; desligando → **503 + `Retry-After`**; `claim` da fila faz um `SELECT` barato antes da transação. |
+| E7 | ✅ | CSV em *streaming* (sem limite, respeitando *backpressure*); agrupamento de erros em SQL (`GROUP BY`). |
+| S1 | ✅ | **Perfis** `admin`/`operator`/`viewer` aplicados em todas as rotas (viewer vê telefone/CPF/nome mascarados, inclusive no CSV); **auditoria** (`audit_log`, página na interface, `ctl audit`) de login, falhas de login, Conexões, instâncias, disparos, cancelamentos e **exportações de CSV**; **MFA TOTP** (RFC 6238, segredo cifrado, anti-*replay*) via `ctl user:mfa`. ⏭ Índice cego para CPF/telefone adiado (ver abaixo). |
+| S2 | ✅ | `TRUSTED_PROXIES`: `X-Forwarded-For`/`-Proto` só valem vindos de proxy confiável, lidos da direita para a esquerda. Limite **por conta** (10 erros em 15 min → 60 s) além de por IP. Exemplo do nginx corrigido. |
+| S3 | ✅ | `CRM_ALLOWED_HOSTS`: URL do CRM só https e só hosts permitidos (validado ao salvar a Conexão **e** antes de cada execução). `ping-http` recusa rede interna (resolve o DNS; bloqueia privados, loopback, link-local, CGNAT, IPv6 ULA e mapeados) e não segue redirecionamento. |
+| S4 | ✅ | Prévia **sempre mascarada** (`reveal: false`). |
+| S5 | ✅ | Nova `SUPABASE_KEY` (aceita chave restrita); aviso no boot se for `service_role`; o Painel pode mandar `empresa` no corpo e dispensar a consulta. |
+| S6 | ✅ | `Origin: null` e `Sec-Fetch-Site: cross-site` → 403 (inclusive no login). |
+| S7 | ✅ | Formato com `key_id` + AAD (`connection:<id>`); `APP_SECRET_KEY_PREVIOUS` + `ctl key:rotate` (Conexões e segredos de MFA). Formato antigo continua legível. |
+| S8 | ✅/⏭ | Token aceito no header `x-webhook-token` (`POST /hooks/<instância>`); token visível só para admin. ⏭ Guardar só o hash do token e HMAC por remetente: adiados (exigem mudar quem envia). |
+| S9 | ✅ | HSTS e `Permissions-Policy` no Caddy; cookie `__Host-sid` em HTTPS; scrypt `N=2^15` com re-hash automático no login; `UV_THREADPOOL_SIZE=8`; container `read_only`, `cap_drop: ALL`, `no-new-privileges`, `mem_limit`, `pids_limit`; imagem Node fixada por *digest*; instalador do Docker baixado antes de executar. |
+| S10 | ✅ | `react-router-dom` 7.18.7 (`npm audit`: 0 vulnerabilidades); `next` validado com `/^\/(?![\/\\])/`. |
+| P1 | ✅ | FTS5 com conteúdo externo (sem cópia do texto) e gatilhos de *delete*; índice sem uso removido (migração 3, reconstrói o índice existente). |
+| P2 | ✅ | Limpeza em lotes cedendo o *event loop*; *polling* incremental (`after=`) na interface; busca global pelo `rowid` mais recente com limite inferior por data. |
+| P3 | ✅ | `journal_size_limit`, `temp_store`, `cache_size`, `mmap_size`, `PRAGMA optimize` (no boot e a cada 6 h); limite de 50 MB no corpo das respostas HTTP. ⏭ `synchronous=FULL` só para a fila: mantido `NORMAL` (documentado). |
+| O1 | ✅ | Litestream opcional (perfil do compose) para bucket S3/B2/R2; `backup.sh` com `integrity_check`, **gpg AES-256** e rotação; roteiro de restauração no `DEPLOY.md`. |
+| O2 | ✅ | Alertas por webhook (Slack/Discord/Google Chat/Teams) com deduplicação de 6 h: execução falhou/interrompida/parcial relevante, webhook que esgotou tentativas, instância agendada sem sucesso há 2 períodos, disco < 15%, *event loop* travado > 1 s. `/health/ready` (escrita no banco + idade do *tick* do agendador) usado no `HEALTHCHECK`; ping opcional para monitor externo (`HEALTHCHECK_PING_URL`). |
+| O3 | ✅ | GitHub Actions: typecheck + testes em Node 22 e 24, build da web, `npm audit`, build da imagem com teste de fumaça (só-leitura) e publicação no GHCR na branch principal. `DEPLOY.md` com o repositório certo. ⏭ ESLint não adicionado. |
+| O4 | ✅ | Imagem em **Node 24 LTS** (fixada por *digest*); CI roda nas duas versões. |
+| A1 | ✅/⏭ | `ctx.once(chave, fn)`: efeito executado no máximo uma vez por chave, gravado no banco antes e depois (incerto = não repete por padrão). `ctx.fingerprints(ns)` para automações incrementais. ⏭ Isolamento em *workers* e migração das credenciais do Painel para Conexões: adiados. |
+
+**Adiados de propósito (e por quê):**
+- **Isolamento por *worker*** (E3/A1): o problema concreto (trava liberada cedo) foi resolvido sem ele; *workers* trazem custo de
+  serialização e de depuração que só se paga com automações que travam a CPU.
+- **Índice cego para CPF/telefone** (S1): exigiria trocar a busca da interface (que hoje acha "(11) 90000" por prefixo). Com perfis,
+  máscara para *viewer*, auditoria e retenção de 30 dias, o risco residual é baixo.
+- **Credenciais do Painel em Conexões**, **hash do token de webhook** e **HMAC**: dependem de mudanças no Painel/remetentes.
+
 ## 1. Resumo executivo
 
 A base é **acima da média** para um sistema deste porte: o desenho (plataforma neutra + automações plugáveis + instâncias +
