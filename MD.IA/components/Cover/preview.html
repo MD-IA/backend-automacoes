@@ -1,0 +1,31 @@
+<!-- @dsCard height=288 -->
+<style>
+  .cv{position:relative;width:960px;height:288px;background:var(--bg);overflow:hidden}
+  .cv svg{position:absolute;left:0;top:0}
+  .gold{fill:var(--gold-deep)} .blue{fill:var(--blue)} .dk{fill:var(--dark)} .pu{fill:var(--purple)} .d2{fill:var(--dark-2)}
+  .r{rx:var(--radius-xl)} .rs{rx:var(--radius-md)}
+  .ecg-out{fill:none;stroke:var(--fio);stroke-width:2}
+  .ecg-in{fill:none;stroke:var(--bg);stroke-width:4}
+  .tx{position:absolute;left:48px;bottom:36px;width:440px}
+  .tx h1{margin:0;font-family:var(--font-sans);font-size:120px;line-height:.95;font-weight:700;letter-spacing:-1.12px;color:var(--ink-strong)}
+  .tx p{margin:14px 0 0;font-family:var(--font-sans);font-size:14px;color:var(--ink-3)}
+</style>
+<div class="cv">
+<svg width="960" height="288" viewBox="0 0 960 288" aria-hidden="true">
+<!--
+blocks: gold-deep 160x208 slab bleeding off top (x520), blue 224x120 (x696,y48), dark 104x104 (x696,y184), dark-2 144x104 (x816,y184), purple 40x40 satellite.
+arrangement: one tall gold slab with satellites to its right, staggered, blocks flush to the right edge zone x>=480.
+pattern: literal motif — the brand's ECG heartbeat line crosses the blocks, cut out of the blocks in ground colour and faint (fio) over the ground; chosen because the page's own hero is a gold heartbeat line.
+steps/radii: radius-xl (16) on slabs, radius-md (12) on small blocks; sides are multiples of 8.
+-->
+<defs><clipPath id="c"><rect x="520" y="-16" width="160" height="224" rx="16"/><rect x="696" y="48" width="224" height="120" rx="16"/><rect x="696" y="184" width="104" height="104" rx="12"/><rect x="816" y="184" width="144" height="104" rx="16"/></clipPath></defs>
+<rect class="gold r" x="520" y="-16" width="160" height="224"/>
+<rect class="blue r" x="696" y="48" width="224" height="120"/>
+<rect class="dk rs" x="696" y="184" width="104" height="104"/>
+<rect class="d2 r" x="816" y="184" width="144" height="104"/>
+<rect class="pu rs" x="520" y="224" width="40" height="40"/>
+<path class="ecg-out" d="M480 144H560l12 0 10-52 14 100 12-72 10 24H700l12 0 10-44 14 88 12-44 10 0H960"/>
+<path class="ecg-in" clip-path="url(#c)" d="M480 144H560l12 0 10-52 14 100 12-72 10 24H700l12 0 10-44 14 88 12-44 10 0H960"/>
+</svg>
+<div class="tx"><h1>MD.IA</h1><p>Identidade visual da marca.</p></div>
+</div>

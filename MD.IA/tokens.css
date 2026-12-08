@@ -1,0 +1,129 @@
+/* MD.IA — generated from tokens.json */
+:root, [data-theme="escuro"] {
+  --bg: #0a1427; /* Fundo da página (`--bg` / `--navy`). Texto `ink`, `ink-2` e `ink-3` leem sobre ele. */
+  --surface: #111d36; /* Cards e campos sobre `bg` (`--surface`). Texto `ink`, `ink-2`, `ink-3` e dourados leem sobre ele. */
+  --panel-top: #132142; /* Topo do gradiente de painel (`--painel`) e base do `panel-raised`. */
+  --panel-bottom: #0f1a33; /* Base do gradiente de painel: `linear-gradient(180deg, panel-top, panel-bottom)`. */
+  --dark: #1c2f57; /* Azul médio (`--dark`): topo do gradiente `panel-raised` e blocos de destaque. */
+  --dark-2: #142544; /* Azul intermediário (`--dark-2`) para áreas de apoio sobre `bg`. */
+  --gold-soft: #17233d; /* Fundo azul-escuro de callouts (`--gold-soft`), apesar do nome. Texto `ink-2` e `gold` leem sobre ele. */
+  --ink-strong: #ffffff; /* Título principal (`display`) sobre `bg`. */
+  --ink-heading: #f7f9fd; /* H2 e H3 sobre `bg`, `surface` e painéis. */
+  --ink: #eef2f8; /* Texto de corpo e negritos de destaque sobre `bg`, `surface` e painéis (`--ink`). */
+  --ink-2: #c3cddd; /* Texto secundário e rótulo de botão fantasma sobre `bg`, `surface` e `gold-soft`. */
+  --ink-3: #97a3ba; /* Texto terciário, legendas e metadados sobre `bg` e `surface`. */
+  --line: #263858; /* Bordas de 1px de cards e botões fantasma (`--line`). Contraste ~1,5:1 com `bg`: é a borda real da fonte, mantida exata; não use como único indicador de estado. */
+  --gold: #c9a75b; /* Dourado base (`--gold`): rótulos pequenos em caixa-alta (13px) de callouts, sobre `gold-soft` e `surface`. */
+  --gold-deep: #e2c27c; /* Dourado claro (`--gold-deep`): eyebrows, sublinhado de título, texto e borda do botão contador, traço do ECG. Texto sobre `bg` e `surface`. */
+  --gold-light: #f7e3a6; /* Primeira e última parada do gradiente `ouro`. Não use como texto pequeno sobre fundo claro. */
+  --gold-dark: #b8923f; /* Parada escura (55%) do gradiente `ouro`; `#A8842F` fecha o `ouro-texto`. */
+  --on-gold: #0a1427; /* Texto sobre qualquer fundo dourado (botões principais, número dos passos). Mesmo valor de `bg`. */
+  --blue: #4f86e8; /* Azul de marca (`--blue`): letra "M" do logo e brilho radial do topo. Não é cor de texto corrido. */
+  --glow-blue: rgba(79, 134, 232, 0.16); /* Brilho radial no topo da página: `radial-gradient(1100px 520px at 50% -160px, glow-blue, transparent 60%)`. */
+  --fio: rgba(226, 194, 124, 0.32); /* Fio dourado translúcido (`--fio`) em bordas de destaque e no botão contador. */
+  --purple: #b9a3e8; /* Texto e marcas de destaque secundário (`--purple`) sobre `obj-soft`. */
+  --obj-soft: #221e3a; /* Fundo de blocos de destaque secundário (roxo) sobre `bg`. */
+  --ok: #5fc28c; /* Texto/ícone de estado positivo sobre `ok-soft`. Acompanhe sempre de palavra ou ícone. */
+  --ok-soft: #102a1e; /* Fundo de bloco de estado positivo. */
+  --ok-line: #2e7d4f; /* Borda de bloco de estado positivo. */
+  --no: #f08c8c; /* Texto/ícone de estado negativo ou erro sobre `no-soft`. Acompanhe sempre de palavra ou ícone. */
+  --no-soft: #2c1619; /* Fundo de bloco de estado negativo. */
+  --no-line: #8c3b3b; /* Borda de bloco de estado negativo. */
+  --wa: #10261b; /* Fundo verde-escuro de blocos de mensagem (estilo WhatsApp) (`--wa`). */
+  --shadow-card: 0 12px 30px rgba(0, 0, 0, 0.35); /* Elevação de cards e painéis sobre `bg` (`--shadow`). */
+}
+:root {
+  --space-1: 6px; /* Padding horizontal do botão contador `−`. */
+  --space-2: 8px; /* Padding vertical do botão fantasma. */
+  --space-3: 12px; /* Padding horizontal do botão fantasma. */
+  --space-4: 14px; /* Padding horizontal do botão `+1`; respiro interno de cards (valor de card não medido: adotado). */
+  --space-5: 22px; /* Padding horizontal do botão dourado principal. */
+  --radius-sm: 8px; /* Botões principal e fantasma (o mais frequente na página). */
+  --radius-input: 10px; /* Campos de formulário e chips. */
+  --radius-md: 12px; /* Botões contador e etapas. */
+  --radius-lg: 14px; /* Cards e painéis. */
+  --radius-xl: 16px; /* Raio padrão da fonte (`--radius`): painéis grandes. */
+  --radius-pill: 999px; /* Pills e tags. */
+  --wrap-compact: 760px; /* Largura máxima da coluna de conteúdo (`.wrap.compacto`); coluna única estreita, pensada para celular. */
+  --font-sans: "Segoe UI", Arial, sans-serif;
+  --text-display: 700 56px/1.4 var(--font-sans); /* Título principal da página (H1), em `ink-strong`. */
+  --text-title: 600 32px/1.4 var(--font-sans); /* H2 de seção, em `ink-heading`. */
+  --text-subtitle: 700 18px/1.4 var(--font-sans); /* H3 e título de etapa/card, em `ink-heading`. */
+  --text-body: 400 16px/25.6px var(--font-sans); /* Corpo da página, em `ink`. */
+  --text-body-strong: 700 16.5px/1.4 var(--font-sans); /* Destaques em linha de card. */
+  --text-small: 400 13.5px/1.4 var(--font-sans); /* Descrição de card e texto de apoio, em `ink-2`/`ink-3`. */
+  --text-ui: 600 14px/1.4 var(--font-sans); /* Rótulos de campo e controles. */
+  --text-ui-heavy: 800 15px/1.4 var(--font-sans); /* Ênfase curta (rótulos de botão de resposta, números). */
+  --text-eyebrow: 600 12px/19.2px var(--font-sans); /* Rótulo acima de título: escreva em CAIXA-ALTA (text-transform: uppercase), cor `gold-deep`. */
+  --text-label: 600 13px/20.8px var(--font-sans); /* Rótulo de callout: CAIXA-ALTA, cor `gold`. */
+}
+.display {
+  font-family: var(--font-sans);
+  font-size: 56px;
+  line-height: 1.4;
+  font-weight: 700;
+  letter-spacing: -1.12px;
+}
+.title {
+  font-family: var(--font-sans);
+  font-size: 32px;
+  line-height: 1.4;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.subtitle {
+  font-family: var(--font-sans);
+  font-size: 18px;
+  line-height: 1.4;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+.body {
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 25.6px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.body-strong {
+  font-family: var(--font-sans);
+  font-size: 16.5px;
+  line-height: 1.4;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+.small {
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.4;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.ui {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.4;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.ui-heavy {
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.4;
+  font-weight: 800;
+  letter-spacing: 0;
+}
+.eyebrow {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 19.2px;
+  font-weight: 600;
+  letter-spacing: 2.16px;
+}
+.label {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20.8px;
+  font-weight: 600;
+  letter-spacing: 0.78px;
+}

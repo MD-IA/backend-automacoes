@@ -1,0 +1,45 @@
+/* MD.IA: estilos dos componentes. Valores vêm de tokens.css. */
+:root {
+  --ouro: linear-gradient(135deg, #F7E3A6 0%, #E2C27C 28%, #B8923F 55%, #D9B868 78%, #F3DC9E 100%);
+  --ouro-texto: linear-gradient(180deg, #F7E3A6 0%, #D9B868 55%, #A8842F 100%);
+  --painel: linear-gradient(180deg, #132142 0%, #0F1A33 100%);
+  --painel-alto: linear-gradient(135deg, #1C2F57 0%, #132142 100%);
+}
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  background-image: radial-gradient(1100px 520px at 50% -160px, var(--glow-blue), rgba(0, 0, 0, 0) 60%);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.6;
+}
+.pad { padding: 20px; }
+
+.eyebrow { font-size: 12px; line-height: 19.2px; font-weight: 600; letter-spacing: 2.16px; text-transform: uppercase; color: var(--gold-deep); margin: 0; }
+.label-gold { font-size: 13px; line-height: 20.8px; font-weight: 600; letter-spacing: 0.78px; text-transform: uppercase; color: var(--gold); margin: 0; }
+.section-title { font-size: 32px; font-weight: 600; color: var(--ink-heading); margin: 6px 0 0; }
+.section-rule { width: 56px; height: 2px; background: var(--ouro); margin-top: 10px; border: 0; }
+
+.btn { font-family: var(--font-sans); cursor: pointer; }
+.btn-gold { background: var(--ouro); color: var(--on-gold); border: 0; border-radius: var(--radius-sm); padding: 0 var(--space-5); min-height: 44px; font-size: 16px; font-weight: 700; }
+.btn-ghost { background: transparent; color: var(--ink-2); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); font-size: 14px; font-weight: 400; }
+.btn-minus { background: transparent; color: var(--gold-deep); border: 1px solid var(--fio); border-radius: var(--radius-md); padding: 1px var(--space-1); font-size: 18px; font-weight: 800; min-width: 36px; min-height: 36px; }
+.btn-plus { background: var(--ouro); color: var(--on-gold); border: 0; border-radius: var(--radius-md); padding: 0 var(--space-4); font-size: 18px; font-weight: 800; min-height: 36px; }
+.btn:focus-visible { outline: 2px solid var(--gold-deep); outline-offset: 2px; }
+
+.card { background: var(--painel); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: var(--space-4); box-shadow: var(--shadow-card); color: var(--ink); }
+.card h3 { margin: 0 0 6px; font-size: 18px; font-weight: 700; color: var(--ink-heading); }
+.card p { margin: 0; font-size: 13.5px; color: var(--ink-2); }
+.card-raised { background: var(--painel-alto); }
+
+.step-num { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; background: var(--ouro); color: var(--on-gold); font-size: 13px; font-weight: 700; flex: none; }
+.step-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.step-head h3 { margin: 0; font-size: 16px; font-weight: 700; color: var(--ink-heading); }
+
+.callout { background: var(--gold-soft); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: var(--space-4); color: var(--ink-2); }
+.callout p.text { margin: 6px 0 0; font-size: 15px; line-height: 1.6; }
+.callout strong { color: var(--ink); font-weight: 800; }
+
+.ecg { display: block; width: 100%; height: 64px; }
+.ecg path { fill: none; stroke: var(--fio); stroke-width: 1.5; vector-effect: non-scaling-stroke; }

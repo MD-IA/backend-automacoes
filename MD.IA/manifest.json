@@ -1,0 +1,49 @@
+{
+  "manifestVersion": 3,
+  "name": "MD.IA",
+  "namespace": "MDIA",
+  "files": [
+    "components/Button/README.md",
+    "components/Callout/README.md",
+    "components/Card/README.md",
+    "components/Ecg/README.md",
+    "components/Eyebrow/README.md",
+    "components/Step/README.md",
+    "components/bundle.css",
+    "tokens.css"
+  ],
+  "libraries": [],
+  "components": [
+    {
+      "name": "Button",
+      "group": "Ações",
+      "summary": "Botão de ação em quatro variantes: dourado principal, fantasma, contador − e contador +1."
+    },
+    {
+      "name": "Callout",
+      "group": "Superfícies",
+      "summary": "Bloco de aviso: fundo gold-soft, borda line, rótulo label em gold, texto em ink-2 com strong em ink."
+    },
+    {
+      "name": "Card",
+      "group": "Superfícies",
+      "summary": "Painel de conteúdo em gradiente azul-escuro com borda line, raio 14px e shadow-card."
+    },
+    {
+      "name": "Ecg",
+      "group": "Motivo",
+      "summary": "Linha de batimento cardíaco, motivo da marca."
+    },
+    {
+      "name": "Eyebrow",
+      "group": "Texto",
+      "summary": "Rótulo pequeno acima de um título: eyebrow (12px/600, tracking 2,16px, caixa-alta, gold-deep) seguido do section-title e de um fio dourado de 2px."
+    },
+    {
+      "name": "Step",
+      "group": "Superfícies",
+      "summary": "Passo numerado: círculo dourado com número em on-gold, título e descrição dentro de um card."
+    }
+  ],
+  "assetGroups": []
+}
