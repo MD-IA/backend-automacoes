@@ -366,6 +366,8 @@ export class Engine {
           if (!c) throw new Error(`A conta "${p.scope}" não tem configuração salva no painel`);
           redactor.add(c.apiToken);
           redactor.add(c.crmToken);
+          // Mesma regra do painel (aut_var_e_sensivel): variáveis com nome de segredo vêm do Vault e nunca aparecem nos logs.
+          for (const [k, v] of Object.entries(c.variables)) if (/token|secret|senha|password|credential|key/i.test(k)) redactor.add(v);
           w.event('info', 'log', 'Configuração da conta carregada', {
             prontuario: c.prontuario,
             tokenProntuario: !!c.apiToken,

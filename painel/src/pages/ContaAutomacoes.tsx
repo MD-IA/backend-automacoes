@@ -200,7 +200,7 @@ export default function ContaAutomacoes() {
               {prontuarioType && (
                 <div>
                   <Label htmlFor="api_token">Token da API do prontuário</Label>
-                  <Input id="api_token" type="password" value={apiToken} onChange={(e) => setApiToken(e.target.value)} placeholder="Cole o token aqui" />
+                  <Input id="api_token" type="password" value={apiToken} onChange={(e) => setApiToken(e.target.value)} placeholder="Cole o token (em branco mantém o já salvo)" />
                 </div>
               )}
               {prontuarioType === "amplimed" && (
@@ -211,7 +211,7 @@ export default function ContaAutomacoes() {
               )}
               <div>
                 <Label htmlFor="crm_token">Token da API do CRM (InfiniteCRM)</Label>
-                <Input id="crm_token" type="password" value={crmToken} onChange={(e) => setCrmToken(e.target.value)} placeholder="Cole o token do CRM aqui" />
+                <Input id="crm_token" type="password" value={crmToken} onChange={(e) => setCrmToken(e.target.value)} placeholder="Cole o token (em branco mantém o já salvo)" />
               </div>
               <Button className="w-full" onClick={saveConfig} disabled={saving}>
                 <Save className="h-4 w-4" /> {saving ? "Salvando..." : "Salvar configurações"}

@@ -121,7 +121,9 @@ Para limpar as variáveis do terminal: `unset API_TOKEN CRM_API_TOKEN`.
 O hub busca sozinho a configuração de cada conta (prontuário, tokens, automações ativas) no Supabase do painel. Para isso:
 
 1. **Função `hub_conta_config`**: rode no *SQL Editor* do Supabase do painel o arquivo
-   `painel/supabase/migrations/*_hub_conta_config.sql`. Só a chave service_role (a do `.env` do hub) consegue chamá-la.
+   `painel/supabase/migrations/` (os dois arquivos, em ordem). O primeiro fecha o acesso público às funções do cofre e
+   move para o Vault os tokens que ainda estavam em texto puro; o segundo cria `hub_conta_config`, que só a service_role chama.
+   Depois que as edge functions estiverem prontas, `painel/supabase/manual/sincronizacao-no-hub.sql` aponta a sincronização para o hub.
 2. **Edge functions** (`execute-webhook` e a do agendamento): elas passam a mandar só os ids, com o segredo no header.
    Em *Edge Functions → Secrets*, crie `HUB_WEBHOOK_SECRET` com o segredo do passo 3. As chamadas ficam assim:
 

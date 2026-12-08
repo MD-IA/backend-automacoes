@@ -251,21 +251,23 @@ test('ctx.conta(): lê a conta no painel, censura os tokens e falha com mensagem
     scopeOf: (i) => i.conta_id,
     async run(ctx) {
       const c = await ctx.conta(ctx.input.automation_id);
-      ctx.log.info(`vou usar ${c.apiToken} e ${c.crmToken}`);
+      ctx.log.info(`vou usar ${c.apiToken} e ${c.crmToken} e ${c.variables.botkey}`);
       return { summary: { prontuario: c.prontuario, variaveis: c.variables } };
     },
   });
-  const painel = new FakePainel().conta('c1', { prontuario: 'feegow', apiToken: 'token_prontuario_sintetico', crmToken: 'token_crm_sintetico', variables: { dias: '30' } });
+  const painel = new FakePainel().conta('c1', { prontuario: 'feegow', apiToken: 'token_prontuario_sintetico', crmToken: 'token_crm_sintetico', variables: { dias: '30', botkey: 'segredo_da_variavel' } });
   const { engine, runs } = setup([usa], { painel });
 
   const ok = await engine.start({ automationId: 'usa-conta', trigger: 'manual', input: { conta_id: 'c1', automation_id: 'a-1' } }).done;
   assert.equal(ok.status, 'ok');
   assert.equal(ok.scope, 'c1');
   assert.equal(ok.trigger, 'manual');
-  assert.deepEqual(ok.summary, { prontuario: 'feegow', variaveis: { dias: '30' } });
+  assert.deepEqual(ok.summary, { prontuario: 'feegow', variaveis: { dias: '30', botkey: '[censurado]' } });
   assert.deepEqual(painel.calls.at(-1), { contaId: 'c1', automationId: 'a-1' });
   const ev = JSON.stringify(runs.events(ok.id));
   assert.ok(!ev.includes('token_prontuario_sintetico') && !ev.includes('token_crm_sintetico'), 'tokens lidos do painel são censurados');
+  assert.ok(!ev.includes('segredo_da_variavel'), 'variáveis com nome de segredo (como no Vault do painel) são censuradas');
+  assert.match(ev, /\b30\b|dias/);
   assert.match(ev, /Buscar a configuração da conta no painel/);
 
   const semConta = await engine.start({ automationId: 'usa-conta', trigger: 'manual', input: { conta_id: 'nao-existe' } }).done;
