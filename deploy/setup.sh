@@ -31,11 +31,14 @@ if ! grep -qE '^WEBHOOK_SECRET=.+' .env; then
   set_env WEBHOOK_SECRET "$(openssl rand -hex 32)"
   echo "Segredo do webhook gerado."
 fi
-if ! grep -qE '^APP_SECRET_KEY=.+' .env; then
-  set_env APP_SECRET_KEY "$(openssl rand -hex 32)"
-  echo "Chave mestra das Conexões gerada (APP_SECRET_KEY)."
-fi
 chmod 600 .env
+FALTA=""
+for k in PAINEL_SUPABASE_URL PAINEL_SUPABASE_SERVICE_KEY VITE_SUPABASE_URL VITE_SUPABASE_PUBLISHABLE_KEY; do
+  grep -qE "^$k=.+" .env || FALTA="$FALTA $k"
+done
+[ -z "$FALTA" ] || die "Preencha no .env ($(pwd)/.env):$FALTA
+  (Supabase do Painel de Automações > Project Settings > API: URL, chave service_role e chave publishable/anon)
+  Depois rode este script de novo."
 
 say "3/5  HTTPS"
 HTTPS=0
@@ -80,9 +83,7 @@ if [ "$HTTPS" = 1 ]; then
 fi
 echo "Segredo do webhook (header x-webhook-secret): $SECRET"
 echo "  -> guarde num lugar seguro; fica também em $(pwd)/.env"
-echo "ATENÇÃO: copie também a APP_SECRET_KEY do .env para um lugar seguro. Sem ela, as Conexões salvas no banco não podem ser lidas."
+echo "  -> é o mesmo valor do secret HUB_WEBHOOK_SECRET das edge functions do Supabase (DEPLOY.md)"
 echo
-echo "Próximo passo: crie seu usuário da interface web (pede a senha sem mostrar):"
-echo "  docker compose exec -it sync-contatos node dist/ctl.js user:add --username=seu-usuario"
-if [ "$HTTPS" = 1 ]; then echo "  e entre em https://$DOMAIN"; fi
-echo "Depois faça o teste com poucos pacientes (DEPLOY.md, passo 5)."
+if [ "$HTTPS" = 1 ]; then echo "Painel: https://$DOMAIN  (entre com o mesmo login do Supabase do painel)"; fi
+echo "Depois faça o teste com poucos pacientes (DEPLOY.md)."

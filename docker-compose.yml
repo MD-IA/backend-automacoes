@@ -1,6 +1,12 @@
 services:
   sync-contatos:
-    build: .
+    build:
+      context: .
+      # Valores públicos do Supabase do painel, embutidos no JavaScript do painel no build
+      args:
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:-}
+        VITE_SUPABASE_PUBLISHABLE_KEY: ${VITE_SUPABASE_PUBLISHABLE_KEY:-}
+        VITE_ALLOW_SIGNUP: ${VITE_ALLOW_SIGNUP:-false}
     restart: unless-stopped
     env_file: .env
     # Acessível só pela própria VPS (e pelo Caddy, na rede interna do compose)

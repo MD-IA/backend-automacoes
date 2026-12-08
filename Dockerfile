@@ -1,9 +1,18 @@
-# 1) Interface web (React + Vite) -> /app/dist/web
-FROM node:22-alpine AS web
-WORKDIR /app/web
-COPY web/package*.json ./
+# 1) Painel de Automações (React + Vite) -> /app/dist/painel
+#    As variáveis VITE_* são públicas (URL do Supabase e chave publishable) e entram no JavaScript do painel.
+FROM node:22-alpine AS painel
+ARG VITE_SUPABASE_URL
+ARG VITE_SUPABASE_PUBLISHABLE_KEY
+ARG VITE_ALLOW_SIGNUP=false
+ENV VITE_SUPABASE_URL=$VITE_SUPABASE_URL \
+    VITE_SUPABASE_PUBLISHABLE_KEY=$VITE_SUPABASE_PUBLISHABLE_KEY \
+    VITE_ALLOW_SIGNUP=$VITE_ALLOW_SIGNUP
+WORKDIR /app/painel
+COPY painel/package*.json ./
 RUN npm ci
-COPY web ./
+COPY painel ./
+RUN test -n "$VITE_SUPABASE_URL" && test -n "$VITE_SUPABASE_PUBLISHABLE_KEY" \
+    || (echo "Defina VITE_SUPABASE_URL e VITE_SUPABASE_PUBLISHABLE_KEY no .env (build args do painel)" && exit 1)
 RUN npm run build
 
 # 2) Servidor (TypeScript -> JavaScript)
@@ -24,8 +33,8 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
-COPY --from=web /app/dist/web ./dist/web
-# Banco SQLite da plataforma (execuções, logs, conexões criptografadas): fica no volume /data
+COPY --from=painel /app/dist/painel ./dist/painel
+# Banco SQLite do hub (execuções e logs pesquisáveis): fica no volume /data
 RUN mkdir -p /data && chown node:node /data
 USER node
 EXPOSE 3000

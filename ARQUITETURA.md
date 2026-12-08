@@ -1,135 +1,130 @@
-# Arquitetura — plataforma de automações
+# Arquitetura: hub de automações + Painel
 
-Um servidor único (Node + SQLite) que roda **várias automações independentes**, com agendamento, webhooks de entrada,
-credenciais criptografadas e **logs pesquisáveis de 30 dias**. A plataforma não conhece nenhuma automação específica:
-"Sincronizar pacientes" é só a primeira pasta em `src/automations/`.
+Dois lados, um só serviço publicado:
+
+- **Painel de Automações** (`painel/`, React + Vite) — onde se cadastram as automações, os prontuários e a configuração de cada
+  conta (prontuário, tokens, automações ativas, variáveis). Os dados ficam no **Supabase do painel**. O agendamento também fica
+  lá (pg_cron). O painel é servido pelo próprio hub, na mesma origem da API.
+- **Hub** (`src/`, Node + SQLite) — **recebe os webhooks e executa**. Guarda cada execução com linha do tempo, chamadas HTTP e
+  o resultado de cada item, **pesquisáveis por 30 dias**. Não tem login, usuários, credenciais nem agendador próprios.
 
 ```
- Gatilhos                      PLATAFORMA (src/platform)                         Armazenamento
- ───────────                   ──────────────────────────────────────────         ──────────────────
- Painel  POST /webhook/*  ──►  Registro de automações (descobre as pastas)
- CRM     POST /hooks/…    ──►  Fila de entrada DURÁVEL (grava antes de responder) ─► inbox
- Agendador (cron+fuso)    ──►  Motor de execução                                     runs
-Interface web / ctl ────►   • valida entrada (zod) e config da instância         run_events (+busca FTS)
-                                • concorrência por chave, limite global, timeout     run_items  (+busca FTS)
-                                • cancelar, desligar com graça, recuperar no boot    state      (não expira)
-                               Contexto (ctx) entregue a cada automação:             connections (AES-256-GCM)
-                                 log · step · http · item · progress · state         instances
-                                 connection · sleep · redact                         SQLite em /data (volume)
- src/automations/<id>/index.ts  ◄─ plugam aqui:  sincronizar-pacientes · ping-http · (as próximas)
- src/integrations/               clientes de sistemas externos, reutilizados pelas automações (prontuários, InfiniteCRM…)
+ Supabase do painel                                    HUB (este repositório)
+ ─────────────────────                                 ─────────────────────────────────────────────────────────
+ pg_cron (agendamento) ─┐                               POST /webhook/<caminho>   (header x-webhook-secret)
+ botão "Executar"  ─────┼─► edge function ──POST──────►   corpo: { conta_id, automation_id, origem }
+                        │   (só ids, sem tokens)           │
+                        │                                  ▼
+ user_configs + Vault ◄─┼──── RPC hub_conta_config ◄── ctx.conta(): prontuário, tokens, variáveis, automações ativas
+ (tokens no Vault)      │     (service_role)               │            (lido na hora, nunca gravado no hub)
+                        │                                  ▼
+ Supabase Auth  ◄───────┴──── /auth/v1/user ◄────────── /api/*  (o painel manda o access_token do login)
+                                                           │
+ Painel (dist/painel) ◄── servido pelo hub ──────────── Execuções · detalhe · busca nos logs
+                                                           │
+ Supabase geral: companies ◄── só o nome da empresa nos logs (opcional)
 ```
 
-## Três conceitos
+## Fluxo de uma execução
 
-| Conceito | O que é | Onde vive |
-|---|---|---|
-| **Automação** | Código TypeScript com `defineAutomation({...})` | `src/automations/<id>/` |
-| **Instância** | Uma automação ligada a uma clínica/escopo: config, conexões, agendamento, ligada/desligada | banco (`instances`) |
-| **Conexão** | Credencial criptografada de um sistema externo (Feegow, InfiniteCRM…) | banco (`connections`) |
+1. O cron do Supabase (ou o botão **Executar** do painel) chama a edge function, que faz `POST` no webhook do hub com
+   `{ conta_id, automation_id, origem: "agendamento" | "manual" }` e o header `x-webhook-secret`. **Nenhum token vai no corpo.**
+2. O hub valida o segredo, descobre a automação pelo caminho, valida a entrada (zod) e responde `202 { jobId, runId }`
+   (ou `409` se já há uma execução dessa automação para a mesma conta).
+3. A automação chama `ctx.conta(automation_id)`: o hub chama a função `hub_conta_config` do Supabase do painel com a chave
+   service_role. Ela devolve prontuário, tokens (lidos do Vault), identifier da Amplimed, automações ativas e variáveis.
+   Os tokens entram na lista de censura da execução: nunca aparecem em log, banco ou resposta.
+4. Se a automação estiver **desativada para a conta** no painel, a execução termina como `ignorada`.
+5. Tudo fica gravado (linha do tempo, HTTP, itens) e aparece no painel em **Execuções** e **Busca**.
 
-Uma automação diz *o que faz* e *o que precisa*; a instância diz *para quem, quando e com quais credenciais*.
+`origem` vira o gatilho da execução: `manual` → Manual; `agendamento`/`schedule`/`cron` → Agendamento; sem origem → Webhook.
 
 ## Contrato de uma automação
 
 ```ts
 export default defineAutomation({
   id: 'minha-automacao',            // estável; vira chave no banco
-  name: 'Nome para a interface',
+  name: 'Nome que aparece no painel',
   version: '1.0.0',                 // suba ao mudar o comportamento (fica em cada execução)
-  input:  z.object({ ... }),        // valida QUALQUER gatilho (e vai gerar o formulário "Executar agora")
-  config: z.object({ ... }),        // valida a configuração de cada instância
-  secretInputs: ['api_token'],      // campos da entrada que são segredos (nunca vão ao banco/logs)
-  connections: { crm: { systems: ['infinitecrm'] } },       // credenciais por papel
-  scopeOf: (input, config) => input.conta_id,                // escopo (clínica) quando a instância não define
-  concurrency: { key: (i) => i.scope ?? 'x', onConflict: 'reject' | 'queue' },
+  input: z.object({ conta_id: z.string(), automation_id: z.string().optional() }),
+  secretInputs: ['api_token'],      // campos do corpo que são segredos: removidos e censurados (compatibilidade)
+  scopeOf: (input) => input.conta_id,                       // escopo = conta do painel
+  concurrency: { key: ({ scope }) => scope ?? '-', onConflict: 'reject' },
   timeoutMs: 3600_000,
-  triggers: {
-    schedule: true,                                           // aceita cron por instância
-    inbound: { idempotencyKey: (body) => body.messageId },    // webhook de entrada em /hooks/<instância>/<token>
-    webhooks: [{ path: 'meu-caminho', map: (body) => body }], // POST /webhook/<path> (segredo global), ex.: o Painel
-  },
+  webhooks: [{ path: 'meu-caminho', map: (body) => body }], // POST /webhook/meu-caminho (obrigatório: é por aqui que o painel chama)
   async run(ctx) {
-    const crm = ctx.connection('crm');                        // { system, secrets: { token }, config }
+    const conta = await ctx.conta(ctx.input.automation_id); // { prontuario, apiToken, crmToken, variables, activeAutomations… }
     await ctx.step('Buscar dados', async () => {
-      const r = await ctx.http.request({ url: '...' });       // CADA chamada fica registrada no log
+      const r = await ctx.http.request({ url: '...' });     // CADA chamada fica registrada no log
     });
     ctx.item('id-123', 'ok' | 'failed' | 'skipped', { label: 'Maria', detail: '38999…', error: '…' }); // pesquisável
     ctx.progress(feitos, total);
-    ctx.state.set('ultimo', agora);                           // memória que NÃO expira com os logs
+    ctx.state.set('ultimo', agora);                         // memória por conta que NÃO expira com os logs
     return { status: 'ok' | 'partial' | 'ignored', summary: { enviados: 10 } };
   },
 });
 ```
 
-### O que a plataforma faz por você
+### O que o hub faz por você
 - **Logs automáticos**: linha do tempo (etapas e duração), todas as chamadas HTTP (método, host, status, tempo, tentativas, corpo da
   requisição e da resposta **quando dá erro**), itens e resumo. `ctx.newHttp({ logSuccess: false })` para laços com milhares de chamadas.
-- **Censura de segredos**: campos `secretInputs`, segredos de Conexões lidas, e qualquer campo chamado `token`, `authorization`, `senha`,
+- **Censura de segredos**: tokens vindos do painel, campos `secretInputs` e qualquer campo chamado `token`, `authorization`, `senha`,
   `api_key`… somem de entrada, logs, resumo e URLs (`[censurado]`). Os dados de pacientes **aparecem completos** (decisão do projeto).
-- **Robustez**: validação antes de rodar, timeout que vale mesmo se a automação ignora o sinal, cancelamento, concorrência por chave,
-  limite global (`MAX_CONCURRENT_RUNS`), desligamento gracioso e recuperação após reinício.
-- **Resultado `ignored`**: use quando não havia nada a fazer (ex.: mensagem de quem não é paciente). Fica fora das listas por padrão.
+- **Robustez**: validação antes de rodar, timeout que vale mesmo se a automação ignora o sinal, cancelamento pelo painel,
+  concorrência por conta, limite global (`MAX_CONCURRENT_RUNS`), desligamento gracioso e marcação de `interrompido` após reinício.
 
-## Gatilhos
+## Dados
 
-| Gatilho | Como | Garantias |
-|---|---|---|
-| **Painel / avulso** | `POST /webhook/<caminho>` ou `/sync` com `x-webhook-secret` | 202 + `jobId`; 409 se já há execução da mesma chave; `GET /jobs/<id>` |
-| **Webhook de entrada** | `POST /hooks/<instância>/<token>` (o token é a senha) | grava no banco **antes** de responder 200/202; repetição (mesma `idempotencyKey`) é ignorada; falhou → tenta de novo (3×, espera crescente); instância desligada → 200 e fica registrado como ignorado |
-| **Agendamento** | cron de 5 campos + fuso, por instância | próximo horário gravado no banco; execuções perdidas com o servidor fora **não** são recuperadas em lote; se a anterior ainda roda, o disparo vira "ignorado" visível |
-| **Manual** | `ctl run` (e, depois, botão na interface) | |
+**No hub** (SQLite, `DATA_DIR/app.db`, modo WAL): `runs` · `run_events` (+`events_fts`) · `run_items` (+`items_fts`) · `state`.
+A busca ignora acentos e maiúsculas e entende telefone com máscara (`(38) 99956-6564` acha `38999566564`).
+**Retenção**: a cada 6 h apaga execuções, eventos e itens com mais de `RETENTION_DAYS` (30). `state` não expira.
+As tabelas antigas (`connections`, `instances`, `inbox`, `users`, `sessions`) ficam no arquivo sem uso, para permitir voltar versão.
 
-## Dados (SQLite, `DATA_DIR/app.db`, modo WAL)
-
-`connections` · `instances` · `runs` · `run_events` (+`events_fts`) · `run_items` (+`items_fts`) · `inbox` · `state`.
-A busca de texto ignora acentos e maiúsculas e entende telefone com máscara (`(38) 99956-6564` acha `38999566564`).
-**Retenção**: a cada 6 h apaga `runs`, `run_events`, `run_items` e `inbox` com mais de `RETENTION_DAYS` (30). `state` e
-`connections`/`instances` **nunca** expiram. Execuções em andamento nunca são apagadas.
-Migrações em `src/platform/migrations.ts` (nunca edite uma antiga; acrescente).
+**No Supabase do painel**: `automations`, `prontuarios`, `user_configs` (tokens movidos para o Vault pelo gatilho
+`user_configs_tokens_to_vault`), `user_config_secrets`, `profiles`, `user_roles`. O hub só **lê**, e só pela função `hub_conta_config`.
 
 ## Segurança
 
-- Conexões: AES-256-GCM com chave derivada de `APP_SECRET_KEY` (perdeu a chave = perdeu as credenciais; guarde uma cópia).
-- Nada de token em texto claro no arquivo do banco, no WAL, nos eventos ou no stdout (testado).
-- `/hooks/*` autentica pelo token da instância (404 igual para instância inexistente ou token errado); as demais rotas pelo `WEBHOOK_SECRET`.
-- **Interface web** (`web/`, React + Vite + Tailwind, servida pelo mesmo servidor em `dist/web`): login com usuário e senha (scrypt),
-  sessão por cookie `HttpOnly` + `SameSite=Strict` (`Secure` em HTTPS), token CSRF em toda mutação, verificação de `Origin`, bloqueio de
-  tentativas (5 erros = 15 min), cabeçalhos de segurança (CSP, `X-Frame-Options`…). Os usuários são criados só pelo terminal (`ctl user:add`):
-  não há cadastro pela web. A administração por `ctl` continua disponível.
+- Webhooks e `/jobs/*`: header `x-webhook-secret` (comparação em tempo constante). O segredo fica no `.env` do hub e nos secrets das
+  edge functions do Supabase.
+- `/api/*`: `Authorization: Bearer <access_token do Supabase>`, conferido em `/auth/v1/user` (cache de 60 s). Sem login próprio.
+- A chave service_role do painel fica só no `.env` do hub. A função `hub_conta_config` é `SECURITY DEFINER` e só o papel
+  `service_role` pode executá-la.
+- CORS de `/api` só para `PAINEL_ORIGINS` (o normal é nem precisar: painel e API na mesma origem). CSP restrita ao próprio hub,
+  ao Supabase do painel e às fontes do Google.
 
-## Limitações conhecidas (v1)
+## API
+
+| Rota | Autenticação | O que faz |
+|---|---|---|
+| `POST /webhook/<caminho>`, `POST /sync` | `x-webhook-secret` | dispara a automação (202 / 409 / 400) |
+| `GET /jobs/<id>` | `x-webhook-secret` | status e relatório de uma execução |
+| `GET /health` | — | `{ ok, automacoes, painel }` |
+| `GET /api/me`, `/api/overview`, `/api/automations` | login do painel | usuário, resumo, automações do hub e seus webhooks |
+| `GET /api/runs` (+ `/:id`, `events`, `items`, `items.csv`, `errors`), `POST /api/runs/:id/cancel` | login do painel | execuções |
+| `GET /api/search?q=&in=items\|events` | login do painel | busca nos logs |
+
+O andamento ao vivo é por atualização periódica (2,5 s enquanto a execução roda).
+
+## Limitações conhecidas
 
 - **Uma instância do servidor** (SQLite + trava em memória). Escalar para vários servidores exigiria Postgres.
-- Tudo roda **no mesmo processo**: uma automação que trave a CPU atrasa as demais (timeouts e cancelamento mitigam). Isolar por
-  processo é possível depois sem mudar o contrato.
-- **Deploy no meio de uma execução longa a interrompe** (vira `interrompido`; entradas de webhook voltam para a fila). Retomada a
-  partir de um ponto (`ctx.checkpoint`) está planejada.
+- Tudo roda **no mesmo processo**: uma automação que trave a CPU atrasa as demais (timeouts e cancelamento mitigam).
+- **Deploy no meio de uma execução longa a interrompe** (vira `interrompido`); o próximo disparo do painel roda de novo.
 - `node:sqlite` é marcado como experimental no Node 22 (a API usada é pequena e isolada em `src/platform/db.ts`).
 
 ## Como criar uma automação nova
 
-1. `src/automations/<id>/index.ts` com `defineAutomation` (use `ping-http` como modelo mínimo).
+1. `src/automations/<id>/index.ts` exportando `defineAutomation` com ao menos um webhook (a pasta é descoberta sozinha).
 2. Clientes de sistemas externos reutilizáveis em `src/integrations/` (não dentro da automação).
-3. Testes com a rede simulada (veja `test/sync-automation.test.ts` e `test/platform-engine.test.ts`).
-4. `docker compose up -d --build`; depois cadastre a instância com `ctl instance:add …` (ver `DEPLOY.md`).
+3. Testes com a rede e o painel simulados (`FakePainel` em `test/helpers.ts`; veja `test/sync-automation.test.ts`).
+4. No painel, em **Automações**, cadastre a automação com o webhook `https://<hub>/webhook/<caminho>`.
 
-## API da interface (`/api`, cookie de sessão)
-
-`/api/login|logout|me|status` · `/api/overview` · `/api/automations` (com JSON Schema de entrada e config, usado para gerar formulários) ·
-`/api/instances` (+ `enable`, `disable`, `rotate-token`, `run`) · `/api/connections` (nunca devolve segredos) ·
-`/api/runs` (filtros + paginação) · `/api/runs/:id` (`events`, `items`, `items.csv`, `errors` agrupados, `cancel`) · `/api/search` · `/api/inbox`.
-O andamento ao vivo é por atualização periódica (2 s enquanto a execução roda); não há SSE.
-
-## Desenvolvimento da interface
+## Desenvolvimento
 
 ```bash
-npm run build:all   # servidor + interface (dist/ e dist/web)
-npm run demo        # servidor com 30 dias de dados FALSOS em http://localhost:3100  (demo / demo-senha-123)
-npm run dev:web     # Vite com recarga automática (aponta /api para localhost:3000)
+npm run dev          # hub em http://localhost:3000 (precisa do .env com PAINEL_SUPABASE_*)
+npm run dev:web      # painel com recarga automática; /api é repassado ao hub local
+npm run build:all    # hub (dist/) + painel (dist/painel)
+npm test
 ```
-
-## Próximas fases
-
-3. Alertas de falha (e-mail/WhatsApp), retomada após reinício (`ctx.checkpoint`) e agendamento de relatórios.
-4. As automações: confirmação de consulta e mídia → prontuário (sob demanda).

@@ -7,7 +7,7 @@ e apertar Enter. Se algo der erro, copie a mensagem e me mande.
 
 1. **O terminal da VPS.** No painel da Hostinger: *VPS → sua VPS → Terminal do navegador* (ou `ssh root@IP-DA-VPS`).
 2. **Um subdomínio** só para este serviço, por exemplo `sync.seudominio.com.br`. Ele serve para ter HTTPS
-   (o Painel manda tokens no corpo da chamada, então HTTP puro não é seguro).
+   (o painel e os logs trafegam dados de pacientes, então HTTP puro não é seguro).
 3. **O IP da VPS** (aparece no painel da Hostinger).
 
 > **VPS nova ou sem nada rodando nela?** Então é só seguir os passos. O script só se comporta diferente se já houver
@@ -37,24 +37,44 @@ apt-get update && apt-get install -y git
 ```
 
 ```bash
-git clone -b claude/kind-thompson-fanlc4 https://github.com/MD-IA/sincronizacao-de-contatos-crm.git
+git clone -b claude/compassionate-feynman-9dxcrz https://github.com/MD-IA/backend-automacoes.git
 ```
 
-Se o código já foi para a branch `main`, remova o `-b claude/kind-thompson-fanlc4`.
+Se o código já foi para a branch `main`, remova o `-b claude/compassionate-feynman-9dxcrz`.
 
 ```bash
-cd sincronizacao-de-contatos-crm
+cd backend-automacoes
 ```
 
 ## 3) Rodar a instalação automática
+
+Na primeira vez o script cria o `.env` e para, pedindo os dados do **Supabase do Painel de Automações**
+(*Project Settings → API*). Abra o arquivo:
+
+```bash
+nano .env
+```
+
+e preencha (Ctrl+O, Enter, Ctrl+X para salvar e sair):
+
+| Variável | Onde achar | Pública? |
+|---|---|---|
+| `PAINEL_SUPABASE_URL` | Project URL | sim |
+| `PAINEL_SUPABASE_SERVICE_KEY` | chave `service_role` (secreta) | **não**: só no `.env` |
+| `VITE_SUPABASE_URL` | a mesma Project URL | sim |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | chave `anon`/publishable | sim (vai no JavaScript do painel) |
+
+Opcional: `SUPABASE_URL` e `SUPABASE_SERVICE_KEY` do Supabase **geral**, só para mostrar o nome da empresa (tabela `companies`) nos logs.
+
+Depois rode:
 
 ```bash
 bash deploy/setup.sh sync.seudominio.com.br
 ```
 
-O script instala o Docker, cria o arquivo de configuração com um **segredo gerado automaticamente**, sobe o serviço
-com HTTPS e confere se respondeu. Na primeira vez demora alguns minutos. No final ele mostra o
-**segredo do webhook** — copie e guarde (também fica no arquivo `.env`). Pode rodar de novo quando quiser; ele não troca o segredo.
+O script instala o Docker, gera o **segredo do webhook**, monta o painel, sobe o serviço com HTTPS e confere se respondeu.
+Na primeira vez demora alguns minutos. No final ele mostra o segredo do webhook: copie e guarde (também fica no `.env`).
+Pode rodar de novo quando quiser; ele não troca o segredo.
 
 ## 4) Conferir
 
@@ -62,7 +82,7 @@ com HTTPS e confere se respondeu. Na primeira vez demora alguns minutos. No fina
 curl https://sync.seudominio.com.br/health
 ```
 
-Deve responder `{"ok":true}`. Se der erro de certificado, espere 1–2 minutos e tente de novo
+Deve responder `{"ok":true,...,"painel":true}`. Se vier `"painel":false`, faltou `PAINEL_SUPABASE_URL`/`PAINEL_SUPABASE_SERVICE_KEY` no `.env`. Se der erro de certificado, espere 1–2 minutos e tente de novo
 (veja *Problemas comuns* se persistir).
 
 ## 5) Testar com poucos pacientes — **sem enviar nada ao CRM**
@@ -96,126 +116,63 @@ docker compose exec -e API_TOKEN -e CRM_API_TOKEN sync-contatos node dist/cli.js
 Abra o CRM e confira se os 5 contatos apareceram com a etiqueta **Paciente** e os campos preenchidos.
 Para limpar as variáveis do terminal: `unset API_TOKEN CRM_API_TOKEN`.
 
-## 7) Ligar o Painel no serviço novo
+## 7) Ligar o Supabase do painel no hub
 
-Este serviço substitui os workflows do n8n. A única mudança necessária é no Painel: onde ele hoje chama o n8n (a função do Supabase que faz o `POST`), troque:
+O hub busca sozinho a configuração de cada conta (prontuário, tokens, automações ativas) no Supabase do painel. Para isso:
+
+1. **Função `hub_conta_config`**: rode no *SQL Editor* do Supabase do painel o arquivo
+   `painel/supabase/migrations/*_hub_conta_config.sql`. Só a chave service_role (a do `.env` do hub) consegue chamá-la.
+2. **Edge functions** (`execute-webhook` e a do agendamento): elas passam a mandar só os ids, com o segredo no header.
+   Em *Edge Functions → Secrets*, crie `HUB_WEBHOOK_SECRET` com o segredo do passo 3. As chamadas ficam assim:
+
+   ```
+   POST https://sync.seudominio.com.br/webhook/<caminho>
+   x-webhook-secret: <HUB_WEBHOOK_SECRET>
+   content-type: application/json
+
+   {"conta_id":"123","automation_id":"<id da automação no painel>","origem":"agendamento"}
+   ```
+
+   (`origem` é `"manual"` quando vem do botão Executar.) Tokens **não** vão mais no corpo; se forem, o hub ignora.
+3. **No painel → Automações**, o webhook de cada automação passa a ser a URL do hub:
 
 | Prontuário | URL antiga (n8n) | URL nova |
 |---|---|---|
+| Qualquer um (recomendado) | — | `https://sync.seudominio.com.br/webhook/sincronizar-pacientes` |
 | Feegow | `https://<seu-n8n>/webhook/importacao-fgw` | `https://sync.seudominio.com.br/webhook/importacao-fgw` |
 | Amplimed | `.../webhook/importacao-amplimed` | `https://sync.seudominio.com.br/webhook/importacao-amplimed` |
 | All4Clinic | `.../webhook/importacao-all4clinic` | `https://sync.seudominio.com.br/webhook/importacao-all4clinic` |
-| AsaSaúde | — (novo, não existia no n8n) | `https://sync.seudominio.com.br/webhook/importacao-asasaude` (com `prontuario_type: "asasaude"`) |
+| AsaSaúde | — | `https://sync.seudominio.com.br/webhook/importacao-asasaude` |
 
-E **adicione um header** em todas as chamadas: `x-webhook-secret: <o segredo do passo 3>`.
-O corpo do POST continua exatamente o mesmo. Depois que o Painel apontar para a URL nova, **o n8n não é mais usado por este fluxo** e os três workflows podem ser desativados.
-Se preferir ir com cautela, troque **uma clínica por vez** e desative cada workflow antigo só depois de conferir no CRM (opcional).
+O caminho `sincronizar-pacientes` descobre o prontuário pela configuração da conta. Os caminhos antigos continuam funcionando
+e recusam a execução se o prontuário da conta for outro. Depois disso o n8n não é mais usado e os workflows podem ser desativados
+(se preferir, uma clínica por vez).
 
-A resposta é `202` com um `jobId` (a sincronização roda em segundo plano). Para acompanhar:
+A resposta é `202` com um `jobId` (roda em segundo plano). Acompanhe pelo painel, em **Execuções**, ou:
 
 ```bash
 curl -H "x-webhook-secret: SEU_SEGREDO" https://sync.seudominio.com.br/jobs/ID_DO_JOB
 ```
 
-## Interface web (acompanhar execuções e pesquisar logs)
+## O painel (configurar contas, acompanhar execuções, pesquisar logs)
 
-Depois do `setup.sh`, acesse `https://sync.seudominio.com.br` no navegador. Na primeira vez não existe nenhum usuário: crie o seu
-no terminal da VPS (a senha é pedida sem aparecer na tela; mínimo 10 caracteres):
+Acesse `https://sync.seudominio.com.br` e entre com o **mesmo login do Supabase do painel** (não há usuário separado no hub).
 
-```bash
-docker compose exec -it sync-contatos node dist/ctl.js user:add --username=seu-usuario
-```
+- **Início**: automações, agendamentos e, do hub, sucessos/falhas das últimas 24 h, o que está rodando e o que precisa de atenção.
+- **Automações / Prontuários**: cadastro, como antes.
+- **Execuções**: lista com filtros (automação, status, gatilho, conta). Abra uma execução para ver a linha do tempo,
+  **erros agrupados**, o resultado de **cada paciente** (com CSV), a entrada e o resultado; e cancelar se ainda estiver rodando.
+- **Busca**: digite nome, telefone (com ou sem máscara), CPF ou um pedaço de erro e veja em qual execução apareceu.
+- **Tela da conta** (`/automacoes/<conta>`): configuração da conta e, para quem está logado, as últimas execuções dela.
 
-Pronto: entre com esse usuário e senha. Para criar outros usuários, trocar senha ou desativar alguém: `ctl user:add`, `user:passwd`,
-`user:disable`, `user:list` (veja `ctl` sem argumentos). Pela própria interface (menu no canto superior direito) você também troca a senha e o tema.
-
-O que tem lá:
-
-- **Painel**: execuções das últimas 24 h e 7 dias, taxa de sucesso, o que está rodando (com progresso ao vivo) e o que precisa de atenção, mais um gráfico dos últimos 30 dias.
-- **Execuções**: lista com filtros (automação, instância, status, gatilho, período). Abra uma execução para ver **erros agrupados**,
-  linha do tempo, todas as chamadas HTTP, o resultado de **cada paciente** (com exportação em CSV) e a entrada/resultado.
-- **Busca nos logs**: digite nome, telefone (com ou sem máscara), CPF ou um pedaço de erro e veja em qual execução apareceu.
-- **Automações, Instâncias, Conexões, Webhooks recebidos**: cadastre e ligue/desligue tudo sem usar o terminal (as credenciais ficam criptografadas e nunca são mostradas de volta).
-
-Segurança: login obrigatório (5 erros bloqueiam por 15 minutos), sessão que expira em 12 h sem uso, cookie `HttpOnly`/`SameSite=Strict` (e `Secure` em HTTPS) e proteção CSRF.
-
-## Plataforma de automações (banco, conexões, instâncias, logs)
-
-Além do Painel, o serviço agora é uma **plataforma de automações** (veja `ARQUITETURA.md`): guarda cada execução e seus logs
-por 30 dias, permite agendar e guardar credenciais criptografadas. Os dados ficam no **volume `app_data`** (`/data`), que sobrevive
-a atualizações. O `setup.sh` gera a `APP_SECRET_KEY` (chave que criptografa as credenciais): **copie-a do `.env` para um lugar seguro**.
-
-Enquanto a interface web não existe, você administra por um comando dentro da VPS (na pasta do projeto). Dica: crie um atalho.
-
-```bash
-alias ctl='docker compose exec -it sync-contatos node dist/ctl.js'
-```
-
-Ver as automações e o que cada uma aceita:
-
-```bash
-ctl automations
-```
-
-**Exemplo: sincronizar uma clínica Feegow todo dia às 6h, sem depender do Painel.** Cadastre as credenciais (o valor é pedido sem
-aparecer na tela e fica criptografado):
-
-```bash
-ctl connection:add --id=feegow-clinica-x --system=feegow --name="Feegow Clínica X" --keys=token
-```
-
-```bash
-ctl connection:add --id=crm-clinica-x --system=infinitecrm --name="CRM Clínica X" --keys=token
-```
-
-Crie a instância (automação + clínica + credenciais + horário) e ligue:
-
-```bash
-ctl instance:add --id=sync-clinica-x --automation=sincronizar-pacientes --name="Clínica X" --scope=clinica-x --connect=prontuario=feegow-clinica-x,crm=crm-clinica-x --cron="0 6 * * *"
-```
-
-```bash
-ctl instance:enable --id=sync-clinica-x
-```
-
-Testar agora, só com 5 pacientes e sem enviar nada ao CRM:
-
-```bash
-ctl run --instance=sync-clinica-x --input='{"sample":5,"dry_run":true}'
-```
-
-**Investigar erros** (guardado por 30 dias):
-
-```bash
-ctl runs --status=failed
-```
-
-```bash
-ctl run:show --id=ID_DA_EXECUCAO --events
-```
-
-```bash
-ctl run:show --id=ID_DA_EXECUCAO --items=failed
-```
-
-Buscar um paciente (nome, telefone ou CPF) em todas as execuções, ou um texto de erro:
-
-```bash
-ctl logs:search "João da Silva" --items
-```
-
-```bash
-ctl logs:search "telefone inválido"
-```
-
-Backup do banco (contém as credenciais **criptografadas**; guarde junto a `APP_SECRET_KEY`):
+Os dados das execuções ficam 30 dias no volume `app_data` (`/data`), que sobrevive a atualizações. Backup do banco:
 
 ```bash
 bash deploy/backup.sh
 ```
 
-**O que acontece quando você atualiza ou reinicia:** o que estava rodando é marcado `interrompido` (aparece em `ctl runs`), webhooks de
-entrada recebidos voltam para a fila e são processados, e os agendamentos continuam. Evite atualizar no meio de uma sincronização longa.
+**O que acontece quando você atualiza ou reinicia:** o que estava rodando é marcado `interrompido`. O agendamento é do Supabase,
+então o próximo horário roda normalmente. Evite atualizar no meio de uma sincronização longa.
 
 ## Dia a dia
 
@@ -252,7 +209,11 @@ O serviço **volta sozinho** se a VPS reiniciar. Se reiniciar no meio de uma sin
 
 ## Problemas comuns
 
-- **`401` ao chamar o webhook** — faltou ou está errado o header `x-webhook-secret`.
+- **`401` ao chamar o webhook** — faltou ou está errado o header `x-webhook-secret` (secret `HUB_WEBHOOK_SECRET` das edge functions).
+- **Execução falha com "não tem configuração salva no painel"** — a conta não tem linha em `user_configs`; salve a configuração na tela da conta.
+- **Execução falha falando de `hub_conta_config`** — a função do passo 7 não foi criada, ou a chave do `.env` não é a service_role.
+- **Execução "ignorada"** — a automação está desativada para aquela conta no painel.
+- **Painel diz "Sessão expirada" ou "não está ligado ao Supabase"** — faça login de novo; se persistir, confira `PAINEL_SUPABASE_*` no `.env`.
 - **`409`** — já existe uma sincronização dessa clínica rodando; espere terminar (veja `/jobs/<id>`).
 - **Certificado HTTPS não sai / navegador reclama** — o DNS ainda não aponta para a VPS (passo 1) ou as portas **80 e 443**
   estão bloqueadas: no painel da Hostinger, *VPS → Segurança → Firewall*, libere TCP 80 e 443. Depois: `docker compose restart caddy`.
