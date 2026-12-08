@@ -16,7 +16,11 @@ die()  { printf '\n\033[31mERRO: %s\033[0m\n' "$*" >&2; exit 1; }
 
 say "1/5  Docker"
 if ! command -v docker >/dev/null 2>&1; then
-  curl -fsSL https://get.docker.com | sh
+  # Baixa o instalador para um arquivo antes de executar: download cortado no meio não roda pela metade
+  INSTALLER="$(mktemp)"
+  curl -fsSL --proto '=https' --tlsv1.2 https://get.docker.com -o "$INSTALLER"
+  sh "$INSTALLER"
+  rm -f "$INSTALLER"
 fi
 systemctl enable --now docker >/dev/null 2>&1 || true
 docker compose version >/dev/null 2>&1 || die "Docker Compose não encontrado. Instale o plugin: apt-get install -y docker-compose-plugin"
@@ -34,6 +38,11 @@ fi
 if ! grep -qE '^APP_SECRET_KEY=.+' .env; then
   set_env APP_SECRET_KEY "$(openssl rand -hex 32)"
   echo "Chave mestra das Conexões gerada (APP_SECRET_KEY)."
+fi
+# Migração: o intervalo fixo de 2 s virou intervalo mínimo de 0,5 s com ritmo adaptativo
+if grep -qx 'CRM_DELAY_MS=2000' .env; then
+  set_env CRM_DELAY_MS 500
+  echo "CRM_DELAY_MS 2000 -> 500 (o ritmo agora se ajusta sozinho se o CRM pedir calma)."
 fi
 chmod 600 .env
 
@@ -67,10 +76,10 @@ docker compose up -d --build
 say "5/5  Conferindo"
 OK=0
 for _ in $(seq 1 30); do
-  if curl -fsS --max-time 3 http://127.0.0.1:3000/health >/dev/null 2>&1; then OK=1; break; fi
+  if curl -fsS --max-time 3 http://127.0.0.1:3000/health/ready >/dev/null 2>&1; then OK=1; break; fi
   sleep 2
 done
-[ "$OK" = 1 ] || { docker compose logs --tail=40 sync-contatos || true; die "O serviço não respondeu em /health. Veja os logs acima."; }
+[ "$OK" = 1 ] || { docker compose logs --tail=40 sync-contatos || true; die "O serviço não respondeu em /health/ready. Veja os logs acima."; }
 
 SECRET="$(grep '^WEBHOOK_SECRET=' .env | cut -d= -f2-)"
 printf '\n\033[32mPRONTO! O serviço está no ar.\033[0m\n\n'
@@ -85,4 +94,8 @@ echo
 echo "Próximo passo: crie seu usuário da interface web (pede a senha sem mostrar):"
 echo "  docker compose exec -it sync-contatos node dist/ctl.js user:add --username=seu-usuario"
 if [ "$HTTPS" = 1 ]; then echo "  e entre em https://$DOMAIN"; fi
+echo "Recomendado: ligue o MFA do seu usuário:"
+echo "  docker compose exec -it sync-contatos node dist/ctl.js user:mfa --username=seu-usuario --on"
+echo "Alertas (opcional): defina ALERT_WEBHOOK_URL no .env (Slack/Discord/Google Chat) e rode de novo."
+echo "Backup: bash deploy/backup.sh  (criptografado; agende no cron, veja DEPLOY.md)"
 echo "Depois faça o teste com poucos pacientes (DEPLOY.md, passo 5)."

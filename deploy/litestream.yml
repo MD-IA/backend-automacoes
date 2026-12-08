@@ -1,0 +1,15 @@
+# Litestream: replica o SQLite (/data/app.db) continuamente para um bucket compatível com S3.
+# Variáveis no .env:
+#   LITESTREAM_REPLICA_URL=s3://meu-bucket/automacoes      (B2/R2/MinIO: use também LITESTREAM_ENDPOINT)
+#   LITESTREAM_ENDPOINT=https://s3.us-west-004.backblazeb2.com   (vazio para AWS)
+#   LITESTREAM_ACCESS_KEY_ID=...
+#   LITESTREAM_SECRET_ACCESS_KEY=...
+# O que vai para o bucket contém as Conexões CRIPTOGRAFADAS; a APP_SECRET_KEY não vai (guarde-a à parte).
+dbs:
+  - path: /data/app.db
+    replicas:
+      - url: ${LITESTREAM_REPLICA_URL}
+        endpoint: ${LITESTREAM_ENDPOINT}
+        retention: 168h          # 7 dias de pontos de restauração
+        snapshot-interval: 24h
+        sync-interval: 10s

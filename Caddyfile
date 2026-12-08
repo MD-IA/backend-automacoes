@@ -1,4 +1,18 @@
 # HTTPS automático (Let's Encrypt) para o domínio definido em DOMAIN no .env
 {$DOMAIN} {
-	reverse_proxy sync-contatos:3000
+	encode zstd gzip
+
+	header {
+		# Navegador só fala HTTPS com este domínio por 1 ano (impede rebaixamento para HTTP em Wi-Fi hostil)
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		# A interface não usa câmera, microfone, localização etc.: nenhum script pode pedir
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"
+		-Server
+	}
+
+	# O Caddy SUBSTITUI o X-Forwarded-For que o cliente mandar: o app recebe o IP real
+	reverse_proxy sync-contatos:3000 {
+		health_uri /health
+		health_interval 30s
+	}
 }

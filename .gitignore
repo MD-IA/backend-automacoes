@@ -15,3 +15,7 @@ data/
 
 # dados da demonstração local
 .demo/
+
+# Backups (dados de pacientes) e a senha deles nunca vão para o git nem para a imagem
+backups/
+deploy/.backup-pass
