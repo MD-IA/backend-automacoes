@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 import { silentLogger } from './logger.js';
 import { createPlatform, type Platform } from './platform/platform.js';
-import { validateSchedule } from './platform/scheduler.js';
+import { validateSettingsInput } from './platform/admin.js';
 import type { RunRow } from './platform/stores.js';
 
 /**
@@ -10,8 +10,13 @@ import type { RunRow } from './platform/stores.js';
  * Sem argumentos mostra a ajuda.
  */
 const HELP = `
-Automações
-  automations                                      lista as automações disponíveis e o que cada uma aceita
+Automações (cada uma já nasce com a sua configuração e o seu webhook de entrada)
+  automations                                      lista as automações, o estado e a URL de webhook de cada uma
+  automation:show --id=AUTOMACAO                   configuração e URL do webhook de entrada
+  automation:set --id=AUTOMACAO [--config='{...}'] [--connect=papel=idConexao,papel2=idConexao2]
+                 [--cron="0 8 * * *" | --cron=none] [--tz=America/Sao_Paulo]
+  automation:enable --id=AUTOMACAO     automation:disable --id=AUTOMACAO
+  automation:token --id=AUTOMACAO                  gera um novo token de webhook (o antigo para de funcionar)
 
 Conexões (credenciais guardadas com criptografia)
   connection:add --id=ID --system=SISTEMA --name="Nome" --keys=token[,outra] [--config='{"baseUrl":"https://..."}']
@@ -19,25 +24,14 @@ Conexões (credenciais guardadas com criptografia)
   connection:list
   connection:rm  --id=ID
 
-Instâncias (uma automação ligada a uma clínica/escopo)
-  instance:add --id=ID --automation=AUTOMACAO --name="Nome" [--scope=clinica-x] [--config='{...}']
-               [--connect=papel=idConexao,papel2=idConexao2] [--cron="0 8 * * *"] [--tz=America/Sao_Paulo] [--enable]
-  instance:set --id=ID [--name=..] [--scope=..] [--config='{...}'] [--connect=...] [--cron=... | --cron=none] [--tz=..]
-  instance:enable --id=ID      instance:disable --id=ID
-  instance:show --id=ID        mostra a URL de webhook de entrada (se a automação receber webhooks)
-  instance:token --id=ID       gera um novo token de webhook
-  instance:list [--automation=AUTOMACAO]
-  instance:rm --id=ID
-
 Usuários da interface web
   user:add --username=NOME                         cria um usuário (a senha é pedida sem aparecer; mínimo 10 caracteres)
   user:passwd --username=NOME                      troca a senha (derruba as sessões abertas)
   user:list     user:disable --username=NOME     user:enable --username=NOME     user:rm --username=NOME
 
 Execuções e logs
-  run --instance=ID [--input='{...}']              executa agora (em primeiro plano) e mostra o resultado
-  run --automation=AUTOMACAO --input='{...}'       execução avulsa
-  runs [--automation=A] [--instance=ID] [--status=failed] [--all] [--limit=20]
+  run --automation=AUTOMACAO [--input='{...}']     executa agora (em primeiro plano) e mostra o resultado
+  runs [--automation=A] [--status=failed] [--all] [--limit=20]
   run:show --id=RUN [--events] [--items=failed|ok|skipped]
   logs:search "texto" [--items] [--level=error] [--automation=A]    busca nos últimos 30 dias (nome, telefone, erro…)
   purge                                            apaga agora o que passou da retenção
@@ -104,14 +98,16 @@ async function main() {
 }
 
 async function dispatch(p: Platform) {
-  const { registry, connections, instances, runs, engine } = p;
+  const { registry, connections, settings, runs, engine } = p;
   switch (command) {
     case 'automations':
       for (const a of registry.list()) {
         console.log(`\n${a.id}  v${a.version}  —  ${a.name}`);
         if (a.description) console.log(`  ${a.description}`);
         const t = a.triggers;
-        console.log(`  gatilhos: ${['manual', t?.schedule && 'agendamento', t?.inbound && 'webhook de entrada', t?.webhooks?.length && `webhooks avulsos (${t.webhooks.map((w) => '/webhook/' + w.path).join(', ')})`].filter(Boolean).join(' · ')}`);
+        console.log(`  gatilhos: ${['webhook de entrada', 'manual', t?.schedule && 'agendamento', t?.webhooks?.length && `webhooks avulsos (${t.webhooks.map((w) => '/webhook/' + w.path).join(', ')})`].filter(Boolean).join(' · ')}`);
+        const st = settings.ensure(a.id);
+        console.log(`  ${st.enabled ? '● ligada' : '○ desligada'}   webhook: POST https://<seu-dominio>/hooks/${a.id}/${st.webhookToken}`);
         for (const [role, c] of Object.entries(a.connections ?? {})) console.log(`  conexão "${role}": ${c.systems.join(' | ')}${c.optional ? ' (opcional)' : ''}${c.description ? ' — ' + c.description : ''}`);
       }
       return;
@@ -136,55 +132,40 @@ async function dispatch(p: Platform) {
       connections.delete(need('id'));
       return console.log('Conexão removida.');
 
-    case 'instance:add': {
-      const def = registry.get(need('automation')) ?? fail(`Automação "${opts.automation}" não existe (veja: automations)`);
-      const cron = opts.cron && opts.cron !== 'none' ? opts.cron : undefined;
-      const tz = opts.tz ?? 'America/Sao_Paulo';
-      if (cron) {
-        if (!def.triggers?.schedule) fail(`A automação "${def.id}" não aceita agendamento`);
-        validateSchedule(cron, tz);
-      }
-      const connect = parseConnect(opts.connect);
-      checkConnections(p, def.connections, connect);
-      if (def.config) {
-        const r = def.config.safeParse(json('config') ?? {});
-        if (!r.success) fail(`--config inválida: ${r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`);
-      }
-      const inst = instances.create({ id: need('id'), automationId: def.id, name: need('name'), scope: opts.scope, config: json('config'), connections: connect, scheduleCron: cron, scheduleTz: tz, enabled: opts.enable === 'true' });
-      console.log(`Instância "${inst.id}" criada (${inst.enabled ? 'LIGADA' : 'desligada — use instance:enable'}).`);
-      return showInstance(p, inst.id);
-    }
-    case 'instance:set': {
-      const cur = instances.get(need('id')) ?? fail('Instância não existe');
-      const def = registry.get(cur.automationId)!;
-      const patch: Parameters<typeof instances.update>[1] = {};
-      if (opts.name) patch.name = opts.name;
-      if (opts.scope) patch.scope = opts.scope;
+    case 'automation:show':
+      return showAutomation(p, need('id'));
+    case 'automation:set': {
+      const def = registry.get(need('id')) ?? fail(`Automação "${opts.id}" não existe (veja: automations)`);
+      const cur = settings.ensure(def.id);
+      const patch: Parameters<typeof settings.update>[1] = {};
       if (opts.config) patch.config = json('config');
-      if (opts.connect !== undefined) (checkConnections(p, def.connections, parseConnect(opts.connect)), (patch.connections = parseConnect(opts.connect)));
+      if (opts.connect !== undefined) patch.connections = parseConnect(opts.connect);
       if (opts.tz) patch.scheduleTz = opts.tz;
-      if (opts.cron) {
-        patch.scheduleCron = opts.cron === 'none' ? null : opts.cron;
-        if (patch.scheduleCron) validateSchedule(patch.scheduleCron, opts.tz ?? cur.scheduleTz);
+      if (opts.cron) patch.scheduleCron = opts.cron === 'none' ? null : opts.cron;
+      try {
+        validateSettingsInput(p, def, {
+          config: patch.config ?? cur.config,
+          connections: patch.connections ?? cur.connections,
+          scheduleCron: patch.scheduleCron === undefined ? cur.scheduleCron : patch.scheduleCron,
+          scheduleTz: patch.scheduleTz ?? cur.scheduleTz,
+        });
+      } catch (e) {
+        return fail(e instanceof Error ? e.message : String(e));
       }
-      instances.update(cur.id, patch);
-      return showInstance(p, cur.id);
+      settings.update(def.id, patch);
+      return showAutomation(p, def.id);
     }
-    case 'instance:enable':
-    case 'instance:disable':
-      instances.setEnabled(need('id'), command === 'instance:enable');
-      return showInstance(p, opts.id!);
-    case 'instance:token':
-      instances.rotateToken(need('id'));
-      return showInstance(p, opts.id!);
-    case 'instance:show':
-      return showInstance(p, need('id'));
-    case 'instance:list':
-      for (const i of instances.list({ automationId: opts.automation })) console.log(`${i.enabled ? '●' : '○'} ${i.id.padEnd(26)} ${i.automationId.padEnd(24)} ${(i.scope ?? '').padEnd(18)} ${i.scheduleCron ? `cron "${i.scheduleCron}" (${i.scheduleTz})` : ''}  ${i.name}`);
-      return;
-    case 'instance:rm':
-      instances.delete(need('id'));
-      return console.log('Instância removida (o histórico de execuções permanece até a retenção).');
+    case 'automation:enable':
+    case 'automation:disable': {
+      const id = (registry.get(need('id')) ?? fail('Automação não existe')).id;
+      settings.setEnabled(id, command === 'automation:enable');
+      return showAutomation(p, id);
+    }
+    case 'automation:token': {
+      const id = (registry.get(need('id')) ?? fail('Automação não existe')).id;
+      settings.rotateToken(id);
+      return showAutomation(p, id);
+    }
 
     case 'user:add': {
       const username = need('username');
@@ -219,10 +200,9 @@ async function dispatch(p: Platform) {
     }
 
     case 'run': {
-      const instanceId = opts.instance;
-      const automationId = instanceId ? instances.get(instanceId)?.automationId ?? fail('Instância não existe') : need('automation');
-      if (instanceId && !opts.force && runs.list({ instanceId, status: ['queued', 'running'] }).length) fail('Já há uma execução em andamento desta instância (o servidor está rodando uma?). Use --force para ignorar.');
-      const { run, done } = engine.start({ automationId, instanceId, trigger: 'manual', input: json('input') });
+      const automationId = (registry.get(need('automation')) ?? fail(`Automação "${opts.automation}" não existe (veja: automations)`)).id;
+      if (!opts.force && runs.list({ automationId, status: ['queued', 'running'] }).length) fail('Já há uma execução em andamento desta automação (o servidor está rodando uma?). Use --force para ignorar.');
+      const { run, done } = engine.start({ automationId, trigger: 'manual', input: json('input') });
       console.log(`Execução ${run.id} iniciada…`);
       const final = await done;
       printRun(final);
@@ -230,8 +210,8 @@ async function dispatch(p: Platform) {
       return;
     }
     case 'runs': {
-      const list = runs.list({ automationId: opts.automation, instanceId: opts.instance, status: opts.status as RunRow['status'] | undefined, hideIgnored: opts.all !== 'true', limit: Number(opts.limit ?? 20) });
-      for (const r of list) console.log(`${when(r.createdAt)}  ${r.status.padEnd(11)} ${r.automationId.padEnd(24)} ${(r.scope ?? r.instanceId ?? '').padEnd(18)} ${dur(r).padStart(8)}  itens ✔${r.itemsOk} ✖${r.itemsFailed} ↷${r.itemsSkipped}  ${r.id}${r.error ? `  ⚠ ${r.error.slice(0, 70)}` : ''}`);
+      const list = runs.list({ automationId: opts.automation, status: opts.status as RunRow['status'] | undefined, hideIgnored: opts.all !== 'true', limit: Number(opts.limit ?? 20) });
+      for (const r of list) console.log(`${when(r.createdAt)}  ${r.status.padEnd(11)} ${r.automationId.padEnd(24)} ${(r.scope ?? '').padEnd(18)} ${dur(r).padStart(8)}  itens ✔${r.itemsOk} ✖${r.itemsFailed} ↷${r.itemsSkipped}  ${r.id}${r.error ? `  ⚠ ${r.error.slice(0, 70)}` : ''}`);
       if (!list.length) console.log('Nenhuma execução encontrada.');
       return;
     }
@@ -258,21 +238,13 @@ async function dispatch(p: Platform) {
   }
 }
 
-function checkConnections(p: Platform, req: Record<string, { systems: string[]; optional?: boolean }> | undefined, connect: Record<string, string> | undefined) {
-  for (const [role, id] of Object.entries(connect ?? {})) {
-    const need = req?.[role] ?? fail(`A automação não tem o papel de conexão "${role}"`);
-    const c = p.connections.getPublic(id) ?? fail(`Conexão "${id}" não existe (veja: connection:list)`);
-    if (!need.systems.includes(c.system)) fail(`Conexão "${id}" é "${c.system}", mas "${role}" aceita: ${need.systems.join(', ')}`);
-  }
-}
-
-function showInstance(p: Platform, id: string) {
-  const i = p.instances.get(id) ?? fail('Instância não existe');
-  const def = p.registry.get(i.automationId);
-  console.log(`\n${i.enabled ? '● LIGADA' : '○ desligada'}  ${i.id}  (${i.automationId})  ${i.name}`);
-  console.log(`  escopo: ${i.scope ?? '—'}   config: ${JSON.stringify(i.config)}   conexões: ${JSON.stringify(i.connections)}`);
-  console.log(`  agendamento: ${i.scheduleCron ? `"${i.scheduleCron}" (${i.scheduleTz}) — próxima: ${when(i.nextRunAt)}` : 'nenhum'}`);
-  if (def?.triggers?.inbound) console.log(`  webhook de entrada: POST https://<seu-dominio>/hooks/${i.id}/${i.webhookToken}\n  (o token é a senha deste webhook: não compartilhe; troque com instance:token)`);
+function showAutomation(p: Platform, id: string) {
+  const def = p.registry.get(id) ?? fail('Automação não existe');
+  const st = p.settings.ensure(def.id);
+  console.log(`\n${st.enabled ? '● LIGADA' : '○ desligada'}  ${def.id}  ${def.name}`);
+  console.log(`  config: ${JSON.stringify(st.config)}   conexões: ${JSON.stringify(st.connections)}`);
+  console.log(`  agendamento: ${st.scheduleCron ? `"${st.scheduleCron}" (${st.scheduleTz}) — próxima: ${when(st.nextRunAt)}` : 'nenhum'}`);
+  console.log(`  webhook de entrada: POST https://<seu-dominio>/hooks/${def.id}/${st.webhookToken}\n  (o token é a senha deste webhook: não compartilhe; troque com automation:token)`);
 }
 
 function printRun(r: RunRow) {

@@ -1,11 +1,11 @@
 import type { Logger } from '../types.js';
 import { ConflictError, ValidationError, type Engine } from './engine.js';
 import type { Registry } from './registry.js';
-import type { InboxRow, InboxStore, InstancesStore } from './stores.js';
+import type { InboxRow, InboxStore, SettingsStore } from './stores.js';
 
 export interface InboxWorkerDeps {
   inbox: InboxStore;
-  instances: InstancesStore;
+  settings: SettingsStore;
   engine: Engine;
   registry: Registry;
   log: Logger;
@@ -18,7 +18,7 @@ const DEFAULT_ATTEMPTS = 3;
 const DEFAULT_RETRY_MS = 30_000;
 
 /**
- * Processa a fila de entrada (webhooks recebidos): cada item vira uma execução da automação da instância.
+ * Processa a fila de entrada (webhooks recebidos): cada item vira uma execução da automação dona do webhook.
  * Entrega "pelo menos uma vez": falhou → tenta de novo com espera crescente até o limite de tentativas.
  */
 export class InboxWorker {
@@ -58,14 +58,14 @@ export class InboxWorker {
   }
 
   private async process(row: InboxRow): Promise<void> {
-    const { inbox, instances, engine, registry } = this.d;
-    const inst = instances.get(row.instanceId);
-    const def = inst && registry.get(inst.automationId);
-    if (!inst || !def) return inbox.finish(row.id, { status: 'failed', reason: 'Instância ou automação não existe mais' });
-    if (!inst.enabled) return inbox.finish(row.id, { status: 'ignored', reason: 'Instância desligada' });
+    const { inbox, settings, engine, registry } = this.d;
+    const def = registry.get(row.automationId);
+    if (!def) return inbox.finish(row.id, { status: 'failed', reason: 'A automação não existe mais' });
+    if (!settings.ensure(def.id).enabled) return inbox.finish(row.id, { status: 'ignored', reason: 'Automação desligada' });
 
-    const req = { automationId: inst.automationId, instanceId: inst.id, trigger: 'inbox' as const, input: row.payload };
+    const req = { automationId: def.id, trigger: 'inbox' as const, input: row.payload };
     try {
+      req.input = def.triggers?.inbound?.map ? def.triggers.inbound.map(row.payload) : row.payload;
       const { run, done } = engine.start(req);
       const final = await done;
       if (final.status === 'ok' || final.status === 'partial') inbox.finish(row.id, { status: 'done', runId: run.id });
@@ -84,7 +84,7 @@ export class InboxWorker {
   private retryOrFail(row: InboxRow, cfg: { maxAttempts?: number; retryDelayMs?: number } | undefined, reason: string, runId?: string): void {
     const max = cfg?.maxAttempts ?? DEFAULT_ATTEMPTS;
     if (row.attempts >= max) {
-      this.d.log.warn('Entrada esgotou as tentativas', { entrada: row.id, instancia: row.instanceId, motivo: reason });
+      this.d.log.warn('Entrada esgotou as tentativas', { entrada: row.id, automacao: row.automationId, motivo: reason });
       return this.d.inbox.finish(row.id, { status: 'failed', runId, reason: `Falhou após ${row.attempts} tentativa(s): ${reason}` });
     }
     this.d.inbox.retryAt(row.id, Date.now() + (cfg?.retryDelayMs ?? DEFAULT_RETRY_MS) * row.attempts, reason, runId);

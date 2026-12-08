@@ -50,7 +50,7 @@ function defaultWebDir(): string | undefined {
  *  /api/*                                 -> API da interface (login por cookie de sessão + CSRF)
  *  POST /webhook/<caminho> e POST /sync   -> gatilhos "avulsos" declarados pelas automações (ex.: o Painel). Header x-webhook-secret.
  *  GET  /jobs/<id>                        -> status/resultado de uma execução (formato compatível com o Painel). Header x-webhook-secret.
- *  POST /hooks/<instância>/<token>        -> webhooks de entrada de sistemas externos (ex.: CRM). O token da instância é a autenticação.
+ *  POST /hooks/<automação>/<token>        -> webhook de entrada de TODA automação (sistemas externos, ex.: CRM). O token da automação é a autenticação.
  *  GET  /*                                -> interface web (arquivos estáticos, com fallback para index.html)
  */
 export function createApp(opts: AppOptions): Server {
@@ -77,7 +77,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, o: AppOptions &
 
   if (path === '/api' || path.startsWith('/api/')) return handleApi(req, res, url, { platform, limiter: o.limiter });
 
-  // ── webhooks de entrada: autenticados pelo token da própria instância ──
+  // ── webhooks de entrada: autenticados pelo token da própria automação ──
   const hook = /^\/hooks\/([^/]+)\/([^/]+)$/.exec(path);
   if (hook && req.method === 'POST') return inbound(req, res, platform, decodeURIComponent(hook[1]!), decodeURIComponent(hook[2]!));
 
@@ -142,29 +142,29 @@ function serveStatic(webDir: string, urlPath: string, req: IncomingMessage, res:
   createReadStream(file).pipe(res);
 }
 
-async function inbound(req: IncomingMessage, res: ServerResponse, platform: Platform, instanceId: string, token: string) {
-  const inst = platform.instances.get(instanceId);
-  // compara sempre (mesmo sem instância) e responde 404 igual: não revela quais instâncias existem
-  const tokenOk = safeEqual(token, inst?.webhookToken ?? 'x'.repeat(48));
-  const def = inst && platform.registry.get(inst.automationId);
-  if (!inst || !tokenOk || !def?.triggers?.inbound) throw new HttpFail(404, 'Webhook desconhecido');
+async function inbound(req: IncomingMessage, res: ServerResponse, platform: Platform, automationId: string, token: string) {
+  const def = platform.registry.get(automationId);
+  const settings = def && platform.settings.ensure(def.id);
+  // compara sempre (mesmo sem automação) e responde 404 igual: não revela quais automações existem
+  const tokenOk = safeEqual(token, settings?.webhookToken ?? 'x'.repeat(48));
+  if (!def || !settings || !tokenOk) throw new HttpFail(404, 'Webhook desconhecido');
 
   const body = await readJson(req);
   if (body === null || typeof body !== 'object') throw new HttpFail(400, 'Corpo precisa ser JSON (objeto ou lista)');
 
-  // Instância desligada: guarda para você ver que chegou, e responde 200 para o remetente não ficar reenviando.
-  if (!inst.enabled) {
-    const r = platform.inbox.enqueue({ instanceId, payload: body, status: 'ignored', reason: 'Instância desligada' });
-    return send(res, 200, { status: 'ignored', reason: 'instance_disabled', inboxId: r.id });
+  // Automação desligada: guarda para você ver que chegou, e responde 200 para o remetente não ficar reenviando.
+  if (!settings.enabled) {
+    const r = platform.inbox.enqueue({ automationId: def.id, payload: body, status: 'ignored', reason: 'Automação desligada' });
+    return send(res, 200, { status: 'ignored', reason: 'automation_disabled', inboxId: r.id });
   }
 
   let key: string | undefined;
   try {
-    key = def.triggers.inbound.idempotencyKey?.(body);
+    key = def.triggers?.inbound?.idempotencyKey?.(body);
   } catch {
     key = undefined; // payload fora do formato esperado: a validação da automação vai registrar o erro
   }
-  const r = platform.inbox.enqueue({ instanceId, idempotencyKey: key, payload: body }); // gravado ANTES de responder
+  const r = platform.inbox.enqueue({ automationId: def.id, idempotencyKey: key, payload: body }); // gravado ANTES de responder
   if (r.duplicate) return send(res, 200, { status: 'duplicate', inboxId: r.id });
   platform.inboxWorker.kick();
   return send(res, 202, { status: 'accepted', inboxId: r.id });

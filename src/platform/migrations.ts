@@ -150,4 +150,32 @@ export const MIGRATIONS: string[] = [
   CREATE INDEX sessions_user ON sessions(user_id);
   CREATE INDEX sessions_expires ON sessions(expires_at);
   `,
+
+  // 3 — fim das "instâncias": cada automação tem UMA configuração e UM webhook de entrada próprio.
+  // A tabela `instances` e a coluna `runs.instance_id` ficam como estão (legado, ninguém mais lê): nada é apagado.
+  // Só migra automações que tinham exatamente 1 instância; com várias não dá para saber qual vale, então ficam com o padrão.
+  `
+  CREATE TABLE automation_settings (
+    automation_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    config TEXT NOT NULL DEFAULT '{}',
+    connections TEXT NOT NULL DEFAULT '{}',
+    schedule_cron TEXT,
+    schedule_tz TEXT NOT NULL DEFAULT 'America/Sao_Paulo',
+    next_run_at INTEGER,
+    webhook_token TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  INSERT INTO automation_settings (automation_id, enabled, config, connections, schedule_cron, schedule_tz, webhook_token, created_at, updated_at)
+    SELECT automation_id, enabled, config, connections, schedule_cron, schedule_tz, webhook_token, created_at, updated_at
+    FROM instances
+    WHERE automation_id IN (SELECT automation_id FROM instances GROUP BY automation_id HAVING COUNT(*) = 1);
+
+  ALTER TABLE inbox RENAME COLUMN instance_id TO automation_id;
+  UPDATE OR IGNORE inbox SET automation_id = COALESCE((SELECT i.automation_id FROM instances i WHERE i.id = inbox.automation_id), automation_id);
+
+  UPDATE OR IGNORE state SET owner = (SELECT i.automation_id || ':' || COALESCE(i.scope, '-') FROM instances i WHERE i.id = state.owner)
+    WHERE owner IN (SELECT id FROM instances);
+  `,
 ];

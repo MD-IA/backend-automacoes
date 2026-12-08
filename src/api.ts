@@ -1,12 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import { config } from './config.js';
-import { slugify, uniqueId, validateInstanceInput } from './platform/admin.js';
+import { slugify, uniqueId, validateSettingsInput } from './platform/admin.js';
 import { LoginLimiter, type Session } from './platform/auth.js';
 import { ValidationError, type AutomationDef } from './platform/automation.js';
 import { ConflictError } from './platform/engine.js';
 import type { Platform } from './platform/platform.js';
-import type { EventLevel, Instance, ItemRow, ItemStatus, RunFilter, RunRow, RunStatus, TriggerType } from './platform/stores.js';
+import type { AutomationSettings, EventLevel, ItemRow, ItemStatus, RunFilter, RunRow, RunStatus, TriggerType } from './platform/stores.js';
 import { clientIp, HttpFail, isHttps, parseCookies, readJson, safeEqual, send } from './server-util.js';
 
 const COOKIE = 'sid';
@@ -72,7 +72,7 @@ function schemaOf(schema: z.ZodType | undefined, secrets: string[] = []): unknow
 
 export async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL, deps: ApiDeps): Promise<void> {
   const { platform, limiter } = deps;
-  const { auth, runs, instances, connections, registry, engine, inbox } = platform;
+  const { auth, runs, settings, connections, registry, engine, inbox } = platform;
   const path = url.pathname.replace(/\/+$/, '');
   const method = req.method ?? 'GET';
   const q = url.searchParams;
@@ -118,18 +118,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   }
   const user = session.user;
 
-  const instanceName = new Map<string, string>();
-  const nameOfInstance = (id: string | null) => {
-    if (!id) return null;
-    if (!instanceName.has(id)) instanceName.set(id, instances.get(id)?.name ?? id);
-    return instanceName.get(id)!;
-  };
   const summary = (r: RunRow) => ({
     id: r.id,
     automationId: r.automationId,
     automationName: registry.get(r.automationId)?.name ?? r.automationId,
-    instanceId: r.instanceId,
-    instanceName: nameOfInstance(r.instanceId),
     scope: r.scope,
     trigger: r.trigger,
     status: r.status,
@@ -143,31 +135,31 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     error: r.error,
     progress: r.progress,
   });
-  const instanceView = (i: Instance) => {
-    const def = registry.get(i.automationId);
-    const last = runs.lastRun({ instanceId: i.id });
+  const automationView = (def: AutomationDef) => {
+    const st: AutomationSettings = settings.ensure(def.id);
+    const last = runs.lastRun({ automationId: def.id });
     return {
-      id: i.id,
-      automationId: i.automationId,
-      automationName: def?.name ?? i.automationId,
-      name: i.name,
-      scope: i.scope,
-      enabled: i.enabled,
-      config: i.config,
-      connections: i.connections,
-      scheduleCron: i.scheduleCron,
-      scheduleTz: i.scheduleTz,
-      nextRunAt: i.enabled && i.scheduleCron ? i.nextRunAt : null,
-      createdAt: i.createdAt,
-      updatedAt: i.updatedAt,
+      id: def.id,
+      name: def.name,
+      description: def.description ?? null,
+      version: def.version,
+      inputSchema: schemaOf(def.input, def.secretInputs),
+      configSchema: schemaOf(def.config),
+      connections: def.connections ?? {},
+      triggers: { schedule: !!def.triggers?.schedule, webhooks: (def.triggers?.webhooks ?? []).map((w) => w.path) },
+      enabled: st.enabled,
+      config: st.config,
+      connectionLinks: st.connections,
+      scheduleCron: st.scheduleCron,
+      scheduleTz: st.scheduleTz,
+      nextRunAt: st.enabled && st.scheduleCron ? st.nextRunAt : null,
+      updatedAt: st.updatedAt,
       lastRun: last ? summary(last) : null,
-      inbound: !!def?.triggers?.inbound,
-      webhookPath: def?.triggers?.inbound ? `/hooks/${i.id}/${i.webhookToken}` : null,
+      webhookPath: `/hooks/${def.id}/${st.webhookToken}`,
     };
   };
   const mustRun = (id: string): RunRow => runs.get(id) ?? (() => { throw new HttpFail(404, 'Execução não encontrada'); })();
-  const mustInstance = (id: string): Instance => instances.get(id) ?? (() => { throw new HttpFail(404, 'Instância não encontrada'); })();
-  const mustDef = (id: string): AutomationDef => registry.get(id) ?? (() => { throw new HttpFail(400, `Automação "${id}" não existe`); })();
+  const mustDef = (id: string): AutomationDef => registry.get(id) ?? (() => { throw new HttpFail(404, 'Automação não encontrada'); })();
   const guard = <T>(fn: () => T): T => {
     try {
       return fn();
@@ -214,16 +206,15 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       const last = runs.lastRun({ automationId: def.id });
       const c7 = runs.statusCounts(now - 7 * DAY, def.id);
       const decided = (c7.ok ?? 0) + (c7.partial ?? 0) + (c7.failed ?? 0);
-      const insts = instances.list({ automationId: def.id });
-      const next = insts.filter((i) => i.enabled && i.scheduleCron && i.nextRunAt).map((i) => i.nextRunAt!);
+      const st = settings.ensure(def.id);
       return {
         id: def.id,
         name: def.name,
         lastRun: last ? summary(last) : null,
         successRate7d: decided ? (c7.ok ?? 0) / decided : null,
         runs7d: decided,
-        instances: { total: insts.length, enabled: insts.filter((i) => i.enabled).length },
-        nextRunAt: next.length ? Math.min(...next) : null,
+        enabled: st.enabled,
+        nextRunAt: st.enabled && st.scheduleCron ? st.nextRunAt : null,
       };
     });
     return send(res, 200, {
@@ -237,80 +228,42 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     });
   }
 
-  // ───────── automações ─────────
-  if (method === 'GET' && path === '/api/automations') {
-    return send(res, 200, {
-      items: registry.list().map((d) => ({
-        id: d.id,
-        name: d.name,
-        description: d.description ?? null,
-        version: d.version,
-        inputSchema: schemaOf(d.input, d.secretInputs),
-        configSchema: schemaOf(d.config),
-        connections: d.connections ?? {},
-        triggers: { schedule: !!d.triggers?.schedule, inbound: !!d.triggers?.inbound, webhooks: (d.triggers?.webhooks ?? []).map((w) => w.path) },
-        instances: instances.list({ automationId: d.id }).length,
-        lastRun: (() => { const r = runs.lastRun({ automationId: d.id }); return r ? summary(r) : null; })(),
-      })),
-    });
-  }
-
-  // ───────── instâncias ─────────
-  if (path === '/api/instances') {
-    if (method === 'GET') return send(res, 200, { items: instances.list({ automationId: q.get('automation') ?? undefined }).map(instanceView) });
-    if (method === 'POST') {
-      const b = obj(await readJson(req));
-      const def = mustDef(str(b.automationId, 'automationId', { required: true })!);
-      const name = str(b.name, 'Nome', { required: true, max: 120 })!;
-      const id = str(b.id, 'id', { max: 63 }) ?? uniqueId(slugify(name), (x) => !!instances.get(x));
-      if (instances.get(id)) throw new HttpFail(409, `Já existe uma instância com o id "${id}"`);
-      const cfg = b.config === undefined ? {} : obj(b.config, 'config');
-      const conns = b.connections === undefined ? {} : (obj(b.connections, 'connections') as Record<string, string>);
-      const cron = str(b.scheduleCron, 'scheduleCron');
-      const tz = str(b.scheduleTz, 'scheduleTz') ?? config.appTimezone;
-      guard(() => validateInstanceInput(platform, def, { config: cfg, connections: conns, scheduleCron: cron, scheduleTz: tz }));
-      try {
-        const inst = instances.create({ id, automationId: def.id, name, scope: str(b.scope, 'scope', { max: 80 }), config: cfg, connections: conns, scheduleCron: cron, scheduleTz: tz, enabled: b.enabled === true });
-        return send(res, 201, instanceView(inst));
-      } catch (e) {
-        throw new HttpFail(400, e instanceof Error ? e.message : 'Instância inválida');
-      }
-    }
-  }
-  const im = /^\/api\/instances\/([^/]+)(?:\/(enable|disable|rotate-token|run))?$/.exec(path);
-  if (im) {
-    const id = decodeURIComponent(im[1]!);
-    const action = im[2];
-    const inst = mustInstance(id);
-    const def = mustDef(inst.automationId);
-    if (!action && method === 'GET') return send(res, 200, instanceView(inst));
+  // ───────── automações (cada uma tem a sua configuração e o seu webhook) ─────────
+  if (method === 'GET' && path === '/api/automations') return send(res, 200, { items: registry.list().map(automationView) });
+  const am = /^\/api\/automations\/([^/]+)(?:\/(enable|disable|rotate-token|run))?$/.exec(path);
+  if (am) {
+    const def = mustDef(decodeURIComponent(am[1]!));
+    const action = am[2];
+    if (!action && method === 'GET') return send(res, 200, automationView(def));
     if (!action && method === 'PATCH') {
       const b = obj(await readJson(req));
-      const patch: Parameters<typeof instances.update>[1] = {};
-      if (b.name !== undefined) patch.name = str(b.name, 'Nome', { required: true, max: 120 })!;
-      if (b.scope !== undefined) patch.scope = str(b.scope, 'scope', { max: 80 }) ?? null;
+      const cur = settings.ensure(def.id);
+      const patch: Parameters<typeof settings.update>[1] = {};
       if (b.config !== undefined) patch.config = obj(b.config, 'config');
       if (b.connections !== undefined) patch.connections = obj(b.connections, 'connections') as Record<string, string>;
       if (b.scheduleTz !== undefined) patch.scheduleTz = str(b.scheduleTz, 'scheduleTz', { required: true })!;
       if (b.scheduleCron !== undefined) patch.scheduleCron = str(b.scheduleCron, 'scheduleCron') ?? null;
       if (b.enabled !== undefined) patch.enabled = b.enabled === true;
-      const merged = { config: patch.config ?? inst.config, connections: patch.connections ?? inst.connections, scheduleCron: patch.scheduleCron === undefined ? inst.scheduleCron : patch.scheduleCron, scheduleTz: patch.scheduleTz ?? inst.scheduleTz };
-      guard(() => validateInstanceInput(platform, def, merged));
-      return send(res, 200, instanceView(instances.update(id, patch)));
+      const merged = { config: patch.config ?? cur.config, connections: patch.connections ?? cur.connections, scheduleCron: patch.scheduleCron === undefined ? cur.scheduleCron : patch.scheduleCron, scheduleTz: patch.scheduleTz ?? cur.scheduleTz };
+      guard(() => validateSettingsInput(platform, def, merged));
+      settings.update(def.id, patch);
+      return send(res, 200, automationView(def));
     }
-    if (!action && method === 'DELETE') {
-      instances.delete(id);
-      return send(res, 200, { ok: true });
+    if ((action === 'enable' || action === 'disable') && method === 'POST') {
+      settings.setEnabled(def.id, action === 'enable');
+      return send(res, 200, automationView(def));
     }
-    if ((action === 'enable' || action === 'disable') && method === 'POST') return send(res, 200, instanceView(instances.setEnabled(id, action === 'enable')));
-    if (action === 'rotate-token' && method === 'POST') return send(res, 200, instanceView(instances.rotateToken(id)));
+    if (action === 'rotate-token' && method === 'POST') {
+      settings.rotateToken(def.id);
+      return send(res, 200, automationView(def));
+    }
     if (action === 'run' && method === 'POST') {
       const b = obj(await readJson(req));
       try {
-        const { run } = engine.start({ automationId: inst.automationId, instanceId: id, trigger: 'manual', input: b.input === undefined ? {} : obj(b.input, 'input') });
+        const { run } = engine.start({ automationId: def.id, trigger: 'manual', input: b.input === undefined ? {} : obj(b.input, 'input') });
         return send(res, 202, { runId: run.id });
       } catch (e) {
-        if (e instanceof ConflictError) throw new HttpFail(409, 'Já existe uma execução em andamento desta instância', { runId: e.runId });
+        if (e instanceof ConflictError) throw new HttpFail(409, 'Já existe uma execução em andamento desta automação', { runId: e.runId });
         if (e instanceof ValidationError) throw new HttpFail(400, e.message);
         throw e;
       }
@@ -362,7 +315,6 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     if (trigger && !TRIGGERS.includes(trigger)) throw new HttpFail(400, 'trigger inválido');
     const filter: RunFilter = {
       automationId: q.get('automation') ?? undefined,
-      instanceId: q.get('instance') ?? undefined,
       scope: q.get('scope') ?? undefined,
       status: statuses.length ? statuses : undefined,
       trigger,
@@ -379,8 +331,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     const run = mustRun(decodeURIComponent(rm[1]!));
     const sub = rm[2];
     if (!sub && method === 'GET') {
-      const def = registry.get(run.automationId);
-      return send(res, 200, { ...summary(run), automationVersion: run.automationVersion, input: run.input, result: run.summary, parentRunId: run.parentRunId, eventCounts: runs.eventCounts(run.id), inbound: !!def?.triggers?.inbound, live: engine.isRunning(run.id) });
+      return send(res, 200, { ...summary(run), automationVersion: run.automationVersion, input: run.input, result: run.summary, parentRunId: run.parentRunId, eventCounts: runs.eventCounts(run.id), live: engine.isRunning(run.id) });
     }
     if (sub === 'events' && method === 'GET') {
       const level = (q.get('level') ?? undefined) as EventLevel | undefined;
@@ -431,11 +382,11 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
 
   // ───────── entrada (webhooks recebidos) ─────────
   if (method === 'GET' && path === '/api/inbox') {
-    const f = { instanceId: q.get('instance') ?? undefined, status: (q.get('status') ?? undefined) as 'pending' | undefined };
+    const f = { automationId: q.get('automation') ?? undefined, status: (q.get('status') ?? undefined) as 'pending' | undefined };
     const limit = num('limit', 50, 1, 200);
     const items = inbox.list({ ...f, limit, offset: num('offset', 0) }).map((r) => {
       const raw = JSON.stringify(r.payload ?? null);
-      return { ...r, payload: undefined, payloadPreview: raw.length > 300 ? raw.slice(0, 300) + '…' : raw, instanceName: nameOfInstance(r.instanceId) };
+      return { ...r, payload: undefined, payloadPreview: raw.length > 300 ? raw.slice(0, 300) + '…' : raw, automationName: registry.get(r.automationId)?.name ?? r.automationId };
     });
     return send(res, 200, { items, total: inbox.count(f), limit });
   }
@@ -443,7 +394,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   if (ibm && method === 'GET') {
     const row = inbox.get(Number(ibm[1]));
     if (!row) throw new HttpFail(404, 'Entrada não encontrada');
-    return send(res, 200, { ...row, instanceName: nameOfInstance(row.instanceId) });
+    return send(res, 200, { ...row, automationName: registry.get(row.automationId)?.name ?? row.automationId });
   }
 
   throw new HttpFail(404, 'Rota da API não encontrada');

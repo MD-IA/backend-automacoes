@@ -5,8 +5,8 @@ import { validateSchedule } from './scheduler.js';
 
 const zodIssues = (e: { issues: Array<{ path: PropertyKey[]; message: string }> }) => e.issues.map((i) => (i.path.length ? `${i.path.map(String).join('.')}: ` : '') + i.message).join('; ');
 
-/** Valida o que uma instância pode receber (usado pela API e pela CLI): agendamento, conexões e config. */
-export function validateInstanceInput(p: Platform, def: AutomationDef, v: { config?: Record<string, unknown>; connections?: Record<string, string>; scheduleCron?: string | null; scheduleTz?: string }): void {
+/** Valida o que a configuração de uma automação pode receber (usado pela API e pela CLI): agendamento, conexões e config. */
+export function validateSettingsInput(p: Platform, def: AutomationDef, v: { config?: Record<string, unknown>; connections?: Record<string, string>; scheduleCron?: string | null; scheduleTz?: string }): void {
   if (v.scheduleCron) {
     if (!def.triggers?.schedule) throw new ValidationError(`A automação "${def.id}" não aceita agendamento`);
     try {

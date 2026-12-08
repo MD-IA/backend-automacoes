@@ -69,7 +69,7 @@ export function Overview() {
                 <li key={r.id}>
                   <Link to={`/execucoes/${r.id}`} className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-3 hover:bg-hover sm:px-5">
                     <StatusBadge status={r.status} />
-                    <span className="min-w-0 flex-1 truncate font-medium">{r.automationName}<span className="ml-2 font-normal text-muted">{r.scope ?? r.instanceName ?? ''}</span></span>
+                    <span className="min-w-0 flex-1 truncate font-medium">{r.automationName}<span className="ml-2 font-normal text-muted">{r.scope ?? ''}</span></span>
                     <span className="text-xs text-muted">iniciada {relativeTime(r.startedAt ?? r.createdAt)}</span>
                     {r.progress && <ProgressBar done={r.progress.done} total={r.progress.total} className="w-full sm:w-44" />}
                   </Link>
@@ -96,7 +96,7 @@ export function Overview() {
               </div>
               <dl className="mt-3 grid grid-cols-3 gap-2 text-xs">
                 <div><dt className="text-muted">Sucesso 7 d</dt><dd className="mt-0.5 text-sm font-medium">{formatPercent(a.successRate7d)}</dd></div>
-                <div><dt className="text-muted">Instâncias</dt><dd className="mt-0.5 text-sm font-medium">{a.instances.enabled}<span className="font-normal text-muted"> / {a.instances.total}</span></dd></div>
+                <div><dt className="text-muted">Estado</dt><dd className="mt-0.5 text-sm font-medium">{a.enabled ? 'Ligada' : <span className="text-muted">Desligada</span>}</dd></div>
                 <div><dt className="text-muted">Próxima</dt><dd className="mt-0.5 text-sm font-medium">{a.nextRunAt ? relativeTime(a.nextRunAt) : '—'}</dd></div>
               </dl>
               {a.lastRun && <p className="mt-2.5 truncate border-t pt-2 text-xs text-muted">Última: {relativeTime(a.lastRun.createdAt)}{a.lastRun.scope ? ` · ${a.lastRun.scope}` : ''}</p>}

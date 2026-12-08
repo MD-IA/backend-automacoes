@@ -55,7 +55,7 @@ export function RunDetail() {
         </div>
 
         <div className="mt-4 grid gap-x-8 gap-y-3 border-t pt-4 sm:grid-cols-2 lg:grid-cols-4">
-          <Fact label="Escopo / instância" value={r.scope ?? r.instanceName ?? '—'} sub={r.instanceId ? <Link className="text-accent hover:underline" to={`/instancias/${r.instanceId}`}>{r.instanceName}</Link> : 'Execução avulsa'} />
+          <Fact label="Escopo" value={r.scope ?? '—'} sub={<Link className="text-accent hover:underline" to={`/automacoes/${r.automationId}`}>{r.automationName}</Link>} />
           <Fact label="Gatilho" value={TRIGGER_LABEL[r.trigger] ?? r.trigger} sub={r.automationVersion ? `versão ${r.automationVersion}` : undefined} />
           <Fact label="Início" value={formatDateTime(r.startedAt ?? r.createdAt)} sub={r.finishedAt ? `fim ${formatDateTime(r.finishedAt)}` : live ? 'em andamento' : undefined} />
           <Fact label="Duração" value={live ? formatDuration(Date.now() - (r.startedAt ?? r.createdAt)) : formatDuration(r.durationMs)} sub={totalItems ? `${formatNumber(totalItems)} itens` : undefined} />

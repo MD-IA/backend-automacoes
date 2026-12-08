@@ -110,28 +110,26 @@ export class ConnectionsStore {
 
   usedBy(id: string): string[] {
     return this.db
-      .all<{ id: string; connections: string }>('SELECT id, connections FROM instances')
+      .all<{ automation_id: string; connections: string }>('SELECT automation_id, connections FROM automation_settings')
       .filter((i) => Object.values(parse<Record<string, string>>(i.connections, {})).includes(id))
-      .map((i) => i.id);
+      .map((i) => i.automation_id);
   }
 
   delete(id: string): void {
     const users = this.usedBy(id);
-    if (users.length) throw new Error(`Conexão "${id}" está em uso pelas instâncias: ${users.join(', ')}`);
+    if (users.length) throw new Error(`Conexão "${id}" está em uso pelas automações: ${users.join(', ')}`);
     this.db.run('DELETE FROM connections WHERE id = ?', id);
   }
 }
 
-// ───────────────────────────── Instâncias (automação × clínica/escopo) ─────────────────────────────
+// ───────────────────────────── Configuração de cada automação ─────────────────────────────
 
-export interface Instance {
-  id: string;
+/** Uma por automação (criada sob demanda): liga/desliga, config, conexões padrão, agendamento opcional e o token do webhook. */
+export interface AutomationSettings {
   automationId: string;
-  name: string;
-  scope: string | null;
   enabled: boolean;
   config: Record<string, unknown>;
-  /** papel -> id da conexão (ex.: { crm: "infinitecrm-clinica-x" }) */
+  /** papel -> id da conexão usada quando a entrada não traz as credenciais (ex.: { crm: "infinitecrm-clinica-x" }) */
   connections: Record<string, string>;
   scheduleCron: string | null;
   scheduleTz: string;
@@ -140,11 +138,8 @@ export interface Instance {
   createdAt: number;
   updatedAt: number;
 }
-interface InstanceRow {
-  id: string;
+interface SettingsRow {
   automation_id: string;
-  name: string;
-  scope: string | null;
   enabled: number;
   config: string;
   connections: string;
@@ -155,11 +150,8 @@ interface InstanceRow {
   created_at: number;
   updated_at: number;
 }
-const toInstance = (r: InstanceRow): Instance => ({
-  id: r.id,
+const toSettings = (r: SettingsRow): AutomationSettings => ({
   automationId: r.automation_id,
-  name: r.name,
-  scope: r.scope,
   enabled: r.enabled === 1,
   config: parse(r.config, {}),
   connections: parse(r.connections, {}),
@@ -171,77 +163,53 @@ const toInstance = (r: InstanceRow): Instance => ({
   updatedAt: r.updated_at,
 });
 
-export interface NewInstance {
-  id: string;
-  automationId: string;
-  name: string;
-  scope?: string;
-  enabled?: boolean;
-  config?: Record<string, unknown>;
-  connections?: Record<string, string>;
-  scheduleCron?: string;
-  scheduleTz?: string;
-  now?: number;
-}
-
-export class InstancesStore {
+export class SettingsStore {
   constructor(private readonly db: DB) {}
 
-  create(i: NewInstance): Instance {
-    assertId(i.id, 'id da instância');
-    const now = i.now ?? Date.now();
+  get(automationId: string): AutomationSettings | undefined {
+    const r = this.db.get<SettingsRow>('SELECT * FROM automation_settings WHERE automation_id = ?', automationId);
+    return r ? toSettings(r) : undefined;
+  }
+
+  /** Devolve a configuração da automação, criando a padrão (ligada, sem agendamento, token novo) na primeira vez. */
+  ensure(automationId: string, now = Date.now()): AutomationSettings {
     this.db.run(
-      `INSERT INTO instances (id, automation_id, name, scope, enabled, config, connections, schedule_cron, schedule_tz, webhook_token, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-      i.id, i.automationId, i.name, i.scope ?? null, i.enabled ?? false, JSON.stringify(i.config ?? {}), JSON.stringify(i.connections ?? {}),
-      i.scheduleCron ?? null, i.scheduleTz ?? 'America/Sao_Paulo', randomBytes(24).toString('hex'), now, now,
+      'INSERT OR IGNORE INTO automation_settings (automation_id, webhook_token, created_at, updated_at) VALUES (?,?,?,?)',
+      automationId, randomBytes(24).toString('hex'), now, now,
     );
-    return this.get(i.id)!;
+    return this.get(automationId)!;
   }
 
-  get(id: string): Instance | undefined {
-    const r = this.db.get<InstanceRow>('SELECT * FROM instances WHERE id = ?', id);
-    return r ? toInstance(r) : undefined;
+  list(): AutomationSettings[] {
+    return this.db.all<SettingsRow>('SELECT * FROM automation_settings ORDER BY automation_id').map(toSettings);
   }
 
-  list(filter: { automationId?: string } = {}): Instance[] {
-    const rows = filter.automationId
-      ? this.db.all<InstanceRow>('SELECT * FROM instances WHERE automation_id = ? ORDER BY name', filter.automationId)
-      : this.db.all<InstanceRow>('SELECT * FROM instances ORDER BY automation_id, name');
-    return rows.map(toInstance);
-  }
-
-  update(id: string, p: Partial<Pick<Instance, 'name' | 'scope' | 'config' | 'connections' | 'scheduleCron' | 'scheduleTz' | 'enabled'>>, now = Date.now()): Instance {
-    const cur = this.get(id);
-    if (!cur) throw new Error(`Instância "${id}" não existe`);
-    const n = { ...cur, ...p };
+  update(automationId: string, p: Partial<Pick<AutomationSettings, 'config' | 'connections' | 'scheduleCron' | 'scheduleTz' | 'enabled'>>, now = Date.now()): AutomationSettings {
+    const n = { ...this.ensure(automationId), ...p };
     // mudou agenda/estado: recalcula a próxima execução no próximo ciclo do agendador
     this.db.run(
-      `UPDATE instances SET name=?, scope=?, enabled=?, config=?, connections=?, schedule_cron=?, schedule_tz=?, next_run_at=NULL, updated_at=? WHERE id=?`,
-      n.name, n.scope, n.enabled, JSON.stringify(n.config), JSON.stringify(n.connections), n.scheduleCron, n.scheduleTz, now, id,
+      'UPDATE automation_settings SET enabled=?, config=?, connections=?, schedule_cron=?, schedule_tz=?, next_run_at=NULL, updated_at=? WHERE automation_id=?',
+      n.enabled, JSON.stringify(n.config), JSON.stringify(n.connections), n.scheduleCron, n.scheduleTz, now, automationId,
     );
-    return this.get(id)!;
+    return this.get(automationId)!;
   }
 
-  setEnabled(id: string, enabled: boolean): Instance {
-    return this.update(id, { enabled });
+  setEnabled(automationId: string, enabled: boolean): AutomationSettings {
+    return this.update(automationId, { enabled });
   }
 
-  rotateToken(id: string): Instance {
-    this.db.run('UPDATE instances SET webhook_token = ?, updated_at = ? WHERE id = ?', randomBytes(24).toString('hex'), Date.now(), id);
-    return this.get(id)!;
+  rotateToken(automationId: string): AutomationSettings {
+    this.ensure(automationId);
+    this.db.run('UPDATE automation_settings SET webhook_token = ?, updated_at = ? WHERE automation_id = ?', randomBytes(24).toString('hex'), Date.now(), automationId);
+    return this.get(automationId)!;
   }
 
-  setNextRun(id: string, at: number | null): void {
-    this.db.run('UPDATE instances SET next_run_at = ? WHERE id = ?', at, id);
+  setNextRun(automationId: string, at: number | null): void {
+    this.db.run('UPDATE automation_settings SET next_run_at = ? WHERE automation_id = ?', at, automationId);
   }
 
-  schedulable(): Instance[] {
-    return this.db.all<InstanceRow>("SELECT * FROM instances WHERE enabled = 1 AND schedule_cron IS NOT NULL AND schedule_cron <> ''").map(toInstance);
-  }
-
-  delete(id: string): void {
-    this.db.run('DELETE FROM instances WHERE id = ?', id);
+  schedulable(): AutomationSettings[] {
+    return this.db.all<SettingsRow>("SELECT * FROM automation_settings WHERE enabled = 1 AND schedule_cron IS NOT NULL AND schedule_cron <> ''").map(toSettings);
   }
 }
 
@@ -251,7 +219,6 @@ export interface RunRow {
   id: string;
   automationId: string;
   automationVersion: string | null;
-  instanceId: string | null;
   scope: string | null;
   trigger: TriggerType;
   status: RunStatus;
@@ -271,7 +238,6 @@ interface RunDbRow {
   id: string;
   automation_id: string;
   automation_version: string | null;
-  instance_id: string | null;
   scope: string | null;
   trigger_type: TriggerType;
   status: RunStatus;
@@ -291,7 +257,6 @@ const toRun = (r: RunDbRow): RunRow => ({
   id: r.id,
   automationId: r.automation_id,
   automationVersion: r.automation_version,
-  instanceId: r.instance_id,
   scope: r.scope,
   trigger: r.trigger_type,
   status: r.status,
@@ -354,7 +319,6 @@ const toItem = (r: ItemDbRow): ItemRow => ({ id: r.id, runId: r.run_id, ts: r.ts
 
 export interface RunFilter {
   automationId?: string;
-  instanceId?: string;
   scope?: string;
   status?: RunStatus | RunStatus[];
   trigger?: TriggerType;
@@ -376,11 +340,11 @@ export interface SearchFilter {
 export class RunsStore {
   constructor(private readonly db: DB) {}
 
-  create(r: { id: string; automationId: string; automationVersion?: string; instanceId?: string; scope?: string; trigger: TriggerType; input?: unknown; parentRunId?: string; status?: RunStatus; now?: number }): void {
+  create(r: { id: string; automationId: string; automationVersion?: string; scope?: string; trigger: TriggerType; input?: unknown; parentRunId?: string; status?: RunStatus; now?: number }): void {
     this.db.run(
-      `INSERT INTO runs (id, automation_id, automation_version, instance_id, scope, trigger_type, status, input, parent_run_id, created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?)`,
-      r.id, r.automationId, r.automationVersion, r.instanceId, r.scope, r.trigger, r.status ?? 'queued', r.input === undefined ? null : JSON.stringify(r.input), r.parentRunId, r.now ?? Date.now(),
+      `INSERT INTO runs (id, automation_id, automation_version, scope, trigger_type, status, input, parent_run_id, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      r.id, r.automationId, r.automationVersion, r.scope, r.trigger, r.status ?? 'queued', r.input === undefined ? null : JSON.stringify(r.input), r.parentRunId, r.now ?? Date.now(),
     );
   }
 
@@ -409,7 +373,6 @@ export class RunsStore {
     const where: string[] = [];
     const p: unknown[] = [];
     if (f.automationId) (where.push('automation_id = ?'), p.push(f.automationId));
-    if (f.instanceId) (where.push('instance_id = ?'), p.push(f.instanceId));
     if (f.scope) (where.push('scope = ?'), p.push(f.scope));
     if (f.trigger) (where.push('trigger_type = ?'), p.push(f.trigger));
     if (f.status) {
@@ -449,8 +412,8 @@ export class RunsStore {
     );
   }
 
-  /** Última execução "de verdade" (ignora as ignoradas) de uma automação ou instância. */
-  lastRun(f: { automationId?: string; instanceId?: string }): RunRow | undefined {
+  /** Última execução "de verdade" (ignora as ignoradas) de uma automação. */
+  lastRun(f: { automationId?: string }): RunRow | undefined {
     const { sql: w, params } = this.where({ ...f, hideIgnored: true });
     const r = this.db.get<RunDbRow>(`SELECT * FROM runs ${w} ORDER BY created_at DESC LIMIT 1`, ...params);
     return r ? toRun(r) : undefined;
@@ -565,7 +528,7 @@ export class RunsStore {
 export type InboxStatus = 'pending' | 'processing' | 'done' | 'ignored' | 'failed';
 export interface InboxRow {
   id: number;
-  instanceId: string;
+  automationId: string;
   idempotencyKey: string | null;
   payload: unknown;
   status: InboxStatus;
@@ -578,7 +541,7 @@ export interface InboxRow {
 }
 interface InboxDbRow {
   id: number;
-  instance_id: string;
+  automation_id: string;
   idempotency_key: string | null;
   payload: string;
   status: InboxStatus;
@@ -591,7 +554,7 @@ interface InboxDbRow {
 }
 const toInbox = (r: InboxDbRow): InboxRow => ({
   id: r.id,
-  instanceId: r.instance_id,
+  automationId: r.automation_id,
   idempotencyKey: r.idempotency_key,
   payload: parse(r.payload, null),
   status: r.status,
@@ -605,20 +568,20 @@ const toInbox = (r: InboxDbRow): InboxRow => ({
 
 /**
  * Entrada durável: o webhook é GRAVADO antes de responder 200; se o servidor cair, nada se perde.
- * A mesma chave de idempotência (ex.: id da mensagem) só entra uma vez por instância.
+ * A mesma chave de idempotência (ex.: id da mensagem) só entra uma vez por automação.
  */
 export class InboxStore {
   constructor(private readonly db: DB) {}
 
-  enqueue(i: { instanceId: string; idempotencyKey?: string; payload: unknown; status?: InboxStatus; reason?: string; now?: number }): { id: number; duplicate: boolean } {
+  enqueue(i: { automationId: string; idempotencyKey?: string; payload: unknown; status?: InboxStatus; reason?: string; now?: number }): { id: number; duplicate: boolean } {
     const now = i.now ?? Date.now();
     const r = this.db.run(
-      `INSERT OR IGNORE INTO inbox (instance_id, idempotency_key, payload, status, reason, received_at, next_attempt_at, finished_at)
+      `INSERT OR IGNORE INTO inbox (automation_id, idempotency_key, payload, status, reason, received_at, next_attempt_at, finished_at)
        VALUES (?,?,?,?,?,?,?,?)`,
-      i.instanceId, i.idempotencyKey, JSON.stringify(i.payload), i.status ?? 'pending', i.reason, now, now, i.status && i.status !== 'pending' ? now : null,
+      i.automationId, i.idempotencyKey, JSON.stringify(i.payload), i.status ?? 'pending', i.reason, now, now, i.status && i.status !== 'pending' ? now : null,
     );
     if (r.changes === 0) {
-      const existing = this.db.get<{ id: number }>('SELECT id FROM inbox WHERE instance_id = ? AND idempotency_key = ?', i.instanceId, i.idempotencyKey);
+      const existing = this.db.get<{ id: number }>('SELECT id FROM inbox WHERE automation_id = ? AND idempotency_key = ?', i.automationId, i.idempotencyKey);
       return { id: existing?.id ?? 0, duplicate: true };
     }
     return { id: r.lastInsertRowid, duplicate: false };
@@ -652,10 +615,10 @@ export class InboxStore {
     return r ? toInbox(r) : undefined;
   }
 
-  list(f: { instanceId?: string; status?: InboxStatus; limit?: number; offset?: number } = {}): InboxRow[] {
+  list(f: { automationId?: string; status?: InboxStatus; limit?: number; offset?: number } = {}): InboxRow[] {
     const where: string[] = [];
     const p: unknown[] = [];
-    if (f.instanceId) (where.push('instance_id = ?'), p.push(f.instanceId));
+    if (f.automationId) (where.push('automation_id = ?'), p.push(f.automationId));
     if (f.status) (where.push('status = ?'), p.push(f.status));
     return this.db
       .all<InboxDbRow>(`SELECT * FROM inbox ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ? OFFSET ?`, ...p, Math.min(f.limit ?? 50, 500), f.offset ?? 0)
@@ -667,10 +630,10 @@ export class InboxStore {
     return Object.fromEntries(rows.map((r) => [r.status, r.n]));
   }
 
-  count(f: { instanceId?: string; status?: InboxStatus } = {}): number {
+  count(f: { automationId?: string; status?: InboxStatus } = {}): number {
     const where: string[] = [];
     const p: unknown[] = [];
-    if (f.instanceId) (where.push('instance_id = ?'), p.push(f.instanceId));
+    if (f.automationId) (where.push('automation_id = ?'), p.push(f.automationId));
     if (f.status) (where.push('status = ?'), p.push(f.status));
     return this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM inbox ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`, ...p)?.n ?? 0;
   }
@@ -687,7 +650,7 @@ export class InboxStore {
 
 // ───────────────────────────── Estado persistente das automações ─────────────────────────────
 
-/** Memória chave→valor de cada instância. NÃO é apagada pela retenção de 30 dias dos logs. */
+/** Memória chave→valor de cada automação (e escopo). NÃO é apagada pela retenção de 30 dias dos logs. */
 export class StateStore {
   constructor(private readonly db: DB) {}
 

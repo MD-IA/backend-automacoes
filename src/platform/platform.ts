@@ -11,7 +11,7 @@ import { Engine } from './engine.js';
 import { InboxWorker } from './inbox-worker.js';
 import { discoverAutomations, Registry } from './registry.js';
 import { Scheduler } from './scheduler.js';
-import { ConnectionsStore, InboxStore, InstancesStore, purgeOlderThan, RunsStore, StateStore } from './stores.js';
+import { ConnectionsStore, InboxStore, purgeOlderThan, RunsStore, SettingsStore, StateStore } from './stores.js';
 
 export interface PlatformOptions {
   /** Caminho do arquivo SQLite (padrão: <DATA_DIR>/app.db). Use ':memory:' em testes. */
@@ -32,7 +32,8 @@ export interface PlatformOptions {
 export interface Platform {
   db: DB;
   runs: RunsStore;
-  instances: InstancesStore;
+  /** Configuração de cada automação (liga/desliga, config, conexões, agendamento, token do webhook). */
+  settings: SettingsStore;
   connections: ConnectionsStore;
   state: StateStore;
   inbox: InboxStore;
@@ -54,7 +55,7 @@ export async function createPlatform(o: PlatformOptions = {}): Promise<Platform>
   const db = new DB(o.dbPath ?? join(config.dataDir, 'app.db'));
   const secret = o.secretKey ?? config.appSecretKey;
   const runs = new RunsStore(db);
-  const instances = new InstancesStore(db);
+  const settings = new SettingsStore(db);
   const connections = new ConnectionsStore(db, secret ? deriveKey(secret) : null);
   const state = new StateStore(db);
   const inbox = new InboxStore(db);
@@ -67,20 +68,21 @@ export async function createPlatform(o: PlatformOptions = {}): Promise<Platform>
   }
 
   const makeHttp = o.makeHttp ?? ((onAttempt) => new RetryingHttpClient({ maxRetries: config.http.maxRetries, baseMs: config.http.retryBaseMs, maxMs: config.http.retryMaxMs }, { onAttempt }));
-  const engine = new Engine({ runs, instances, connections, state, registry, log, makeHttp, maxConcurrent: o.maxConcurrentRuns ?? config.maxConcurrentRuns });
-  const scheduler = new Scheduler({ instances, engine, registry, log, tickMs: o.schedulerTickMs });
-  const inboxWorker = new InboxWorker({ inbox, instances, engine, registry, log });
+  const engine = new Engine({ runs, settings, connections, state, registry, log, makeHttp, maxConcurrent: o.maxConcurrentRuns ?? config.maxConcurrentRuns });
+  const scheduler = new Scheduler({ settings, engine, registry, log, tickMs: o.schedulerTickMs });
+  const inboxWorker = new InboxWorker({ inbox, settings, engine, registry, log });
   const retentionDays = o.retentionDays ?? config.retentionDays;
   let retentionTimer: NodeJS.Timeout | undefined;
   let firstPurge: NodeJS.Timeout | undefined;
 
   const platform: Platform = {
-    db, runs, instances, connections, state, inbox, auth, registry, engine, scheduler, inboxWorker, retentionDays,
+    db, runs, settings, connections, state, inbox, auth, registry, engine, scheduler, inboxWorker, retentionDays,
     purge: (now) => purgeOlderThan(db, runs, inbox, retentionDays, now),
     start() {
       const interrupted = runs.markInterrupted();
       const recovered = inbox.recoverProcessing();
       if (interrupted || recovered) log.warn('Recuperação após reinício', { execucoesInterrompidas: interrupted, entradasRecolocadasNaFila: recovered });
+      for (const def of registry.list()) settings.ensure(def.id); // toda automação ganha configuração e webhook assim que existe
       log.info('Automações carregadas', { automacoes: registry.list().map((a) => `${a.id}@${a.version}`) });
       scheduler.start();
       inboxWorker.start();

@@ -1,5 +1,5 @@
 import { Activity, FilterX } from 'lucide-react';
-import { useAutomations, useInstances, useRuns } from '../api/queries';
+import { useAutomations, useRuns } from '../api/queries';
 import type { RunStatus } from '../api/types';
 import { RunTable } from '../components/RunTable';
 import { Button, Card, EmptyState, ErrorBox, PageHeader, Pagination, Select, Skeleton } from '../components/ui';
@@ -20,14 +20,13 @@ const PERIODS: Record<string, { label: string; ms: number }> = { '': { label: 'T
 
 export function Runs() {
   useTitle('Execuções');
-  const [f, set] = useUrlState({ automation: '', instance: '', status: '', trigger: '', periodo: '', ignoradas: '', pagina: '0' });
+  const [f, set] = useUrlState({ automation: '', status: '', trigger: '', periodo: '', ignoradas: '', pagina: '0' });
   const automations = useAutomations();
-  const instances = useInstances(f.automation || undefined);
   const statuses = f.status.split(',').filter(Boolean);
   const offset = Number(f.pagina) * PAGE;
   const showIgnored = f.ignoradas === '1' || statuses.includes('ignored');
   const since = PERIODS[f.periodo]?.ms ? Date.now() - PERIODS[f.periodo]!.ms : undefined;
-  const runs = useRuns({ automation: f.automation || undefined, instance: f.instance || undefined, status: statuses.length ? statuses : undefined, trigger: f.trigger || undefined, hideIgnored: !showIgnored, since: since ? Math.floor(since / 60_000) * 60_000 : undefined, limit: PAGE, offset });
+  const runs = useRuns({ automation: f.automation || undefined, status: statuses.length ? statuses : undefined, trigger: f.trigger || undefined, hideIgnored: !showIgnored, since: since ? Math.floor(since / 60_000) * 60_000 : undefined, limit: PAGE, offset });
   const active = Object.entries(f).some(([k, v]) => v && k !== 'pagina');
 
   const toggleStatus = (s: string) => set({ status: (statuses.includes(s) ? statuses.filter((x) => x !== s) : [...statuses, s]).join(','), pagina: '0' });
@@ -37,13 +36,9 @@ export function Runs() {
       <PageHeader title="Execuções" subtitle="Tudo o que rodou nos últimos dias, com filtros que ficam na URL (dá para compartilhar o link)." />
       <Card className="mb-4 space-y-3">
         <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-          <Select value={f.automation} onChange={(e) => set({ automation: e.target.value, instance: '', pagina: '0' })} aria-label="Automação">
+          <Select value={f.automation} onChange={(e) => set({ automation: e.target.value, pagina: '0' })} aria-label="Automação">
             <option value="">Todas as automações</option>
             {automations.data?.items.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-          </Select>
-          <Select value={f.instance} onChange={(e) => set({ instance: e.target.value, pagina: '0' })} aria-label="Instância">
-            <option value="">Todas as instâncias</option>
-            {instances.data?.items.map((i) => <option key={i.id} value={i.id}>{i.name}{f.automation ? '' : ` · ${i.automationName}`}</option>)}
           </Select>
           <Select value={f.trigger} onChange={(e) => set({ trigger: e.target.value, pagina: '0' })} aria-label="Gatilho">
             <option value="">Qualquer gatilho</option>
@@ -71,7 +66,7 @@ export function Runs() {
             mostrar ignoradas
           </label>
           {active && (
-            <Button size="sm" variant="ghost" className="ml-auto" icon={<FilterX size={14} />} onClick={() => set({ automation: '', instance: '', status: '', trigger: '', periodo: '', ignoradas: '', pagina: '0' })}>
+            <Button size="sm" variant="ghost" className="ml-auto" icon={<FilterX size={14} />} onClick={() => set({ automation: '', status: '', trigger: '', periodo: '', ignoradas: '', pagina: '0' })}>
               Limpar filtros
             </Button>
           )}

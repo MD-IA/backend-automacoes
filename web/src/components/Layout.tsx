@@ -1,4 +1,4 @@
-import { Activity, Boxes, ChevronDown, Inbox, KeyRound, LayoutDashboard, LogOut, Menu, Monitor, Moon, Plug, Search, Sun, Workflow, X } from 'lucide-react';
+import { Activity, ChevronDown, Inbox, KeyRound, LayoutDashboard, LogOut, Menu, Monitor, Moon, Plug, Search, Sun, Workflow, X } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { ApiError, post, setCsrf } from '../api/client';
@@ -14,7 +14,6 @@ const NAV = [
   { to: '/execucoes', label: 'Execuções', icon: Activity },
   { to: '/busca', label: 'Busca nos logs', icon: Search },
   { to: '/automacoes', label: 'Automações', icon: Workflow },
-  { to: '/instancias', label: 'Instâncias', icon: Boxes },
   { to: '/conexoes', label: 'Conexões', icon: Plug },
   { to: '/entrada', label: 'Webhooks recebidos', icon: Inbox },
 ];

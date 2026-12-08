@@ -4,7 +4,7 @@ import type { HttpClient, Logger } from '../types.js';
 import { ValidationError, type AutomationDef, type Level, type RunContext, type RunResult } from './automation.js';
 import { Redactor } from './redact.js';
 import type { Registry } from './registry.js';
-import type { ConnectionFull, ConnectionsStore, EventKind, Instance, InstancesStore, ItemStatus, RunRow, RunsStore, RunStatus, StateStore, TriggerType } from './stores.js';
+import type { AutomationSettings, ConnectionFull, ConnectionsStore, EventKind, ItemStatus, RunRow, RunsStore, RunStatus, SettingsStore, StateStore, TriggerType } from './stores.js';
 
 export { ValidationError };
 
@@ -17,7 +17,6 @@ export class ConflictError extends Error {
 
 export interface StartRequest {
   automationId: string;
-  instanceId?: string;
   scope?: string;
   trigger: TriggerType;
   input?: unknown;
@@ -32,7 +31,7 @@ export interface StartResult {
 
 export interface EngineDeps {
   runs: RunsStore;
-  instances: InstancesStore;
+  settings: SettingsStore;
   connections: ConnectionsStore;
   state: StateStore;
   registry: Registry;
@@ -82,21 +81,16 @@ export class Engine {
     const def = this.d.registry.get(req.automationId);
     if (!def) throw new ValidationError(`Automação "${req.automationId}" não existe`);
 
-    let instance: Instance | undefined;
-    if (req.instanceId) {
-      instance = this.d.instances.get(req.instanceId);
-      if (!instance) throw new ValidationError(`Instância "${req.instanceId}" não existe`);
-      if (instance.automationId !== def.id) throw new ValidationError(`Instância "${instance.id}" pertence a outra automação`);
-    }
+    const settings = this.d.settings.ensure(def.id);
 
     const redactor = new Redactor();
     const rawInput = (req.input && typeof req.input === 'object' ? req.input : {}) as Record<string, unknown>;
     for (const k of def.secretInputs ?? []) redactor.add(rawInput[k]);
 
-    let config: unknown = instance?.config ?? {};
+    let config: unknown = settings.config;
     if (def.config) {
       const r = def.config.safeParse(config);
-      if (!r.success) throw new ValidationError(`Configuração da instância inválida: ${issues(r.error)}`);
+      if (!r.success) throw new ValidationError(`Configuração da automação inválida: ${issues(r.error)}`);
       config = r.data;
     }
     let input: unknown = req.input ?? {};
@@ -106,19 +100,19 @@ export class Engine {
       input = r.data;
     }
 
-    const scope = instance?.scope ?? req.scope ?? def.scopeOf?.(input, config) ?? undefined;
-    const lockKey = def.concurrency ? `${def.id}:${def.concurrency.key({ input, config, instanceId: instance?.id, scope })}` : undefined;
+    const scope = req.scope ?? def.scopeOf?.(input, config) ?? undefined;
+    const lockKey = def.concurrency ? `${def.id}:${def.concurrency.key({ input, config, scope })}` : undefined;
     const prev = lockKey ? this.locks.get(lockKey) : undefined;
     if (prev && (def.concurrency?.onConflict ?? 'reject') === 'reject') throw new ConflictError(prev.runId);
 
     const id = randomUUID();
-    this.d.runs.create({ id, automationId: def.id, automationVersion: def.version, instanceId: instance?.id, scope, trigger: req.trigger, input: redactor.deep(input), parentRunId: req.parentRunId });
+    this.d.runs.create({ id, automationId: def.id, automationVersion: def.version, scope, trigger: req.trigger, input: redactor.deep(input), parentRunId: req.parentRunId });
 
     let release!: () => void;
     const myTurn = new Promise<void>((r) => (release = r));
     if (lockKey) this.locks.set(lockKey, { promise: myTurn, runId: id });
 
-    const done = this.execute({ id, def, instance, input, config, scope, trigger: req.trigger, redactor, prev, release, lockKey });
+    const done = this.execute({ id, def, settings, input, config, scope, trigger: req.trigger, redactor, prev, release, lockKey });
     this.pending.add(done);
     void done.finally(() => this.pending.delete(done));
     return { run: this.d.runs.get(id)!, done };
@@ -128,8 +122,7 @@ export class Engine {
   record(req: StartRequest, status: Extract<RunStatus, 'ignored' | 'failed'>, message: string): RunRow {
     const def = this.d.registry.get(req.automationId);
     const id = randomUUID();
-    const scope = req.scope ?? (req.instanceId ? this.d.instances.get(req.instanceId)?.scope ?? undefined : undefined);
-    this.d.runs.create({ id, automationId: req.automationId, automationVersion: def?.version, instanceId: req.instanceId, scope, trigger: req.trigger, status });
+    this.d.runs.create({ id, automationId: req.automationId, automationVersion: def?.version, scope: req.scope, trigger: req.trigger, status });
     this.d.runs.addEvent({ runId: id, level: status === 'failed' ? 'error' : 'warn', kind: 'system', message });
     this.d.runs.finish(id, { status, error: status === 'failed' ? message : undefined, summary: { motivo: message }, itemsOk: 0, itemsFailed: 0, itemsSkipped: 0 });
     return this.d.runs.get(id)!;
@@ -166,7 +159,7 @@ export class Engine {
   private async execute(p: {
     id: string;
     def: AutomationDef;
-    instance?: Instance;
+    settings: AutomationSettings;
     input: unknown;
     config: unknown;
     scope?: string;
@@ -176,7 +169,7 @@ export class Engine {
     release: () => void;
     lockKey?: string;
   }): Promise<RunRow> {
-    const { id, def, instance, redactor } = p;
+    const { id, def, redactor } = p;
     const rt: Runtime = { ac: new AbortController() };
     this.runtimes.set(id, rt);
     const counters = { ok: 0, failed: 0, skipped: 0 };
@@ -205,7 +198,7 @@ export class Engine {
       rt.ac.signal.throwIfAborted();
 
       this.d.runs.setRunning(id);
-      w.event('info', 'system', `Execução iniciada (gatilho: ${p.trigger}${instance ? `, instância: ${instance.id}` : ''})`);
+      w.event('info', 'system', `Execução iniciada (gatilho: ${p.trigger})`);
       if (def.timeoutMs) {
         timer = setTimeout(() => {
           rt.reason ??= 'timeout';
@@ -291,7 +284,7 @@ export class Engine {
   private buildContext(p: {
     id: string;
     def: AutomationDef;
-    instance?: Instance;
+    settings: AutomationSettings;
     input: unknown;
     config: unknown;
     scope?: string;
@@ -301,8 +294,8 @@ export class Engine {
     counters: { ok: number; failed: number; skipped: number };
     w: ReturnType<Engine['writer']>;
   }): RunContext {
-    const { id, def, instance, redactor, w, counters } = p;
-    const stateOwner = instance?.id ?? `adhoc:${def.id}:${p.scope ?? '-'}`;
+    const { id, def, settings, redactor, w, counters } = p;
+    const stateOwner = `${def.id}:${p.scope ?? '-'}`;
     let lastProgress = 0;
 
     const makeHttp = (logSuccess: boolean): HttpClient =>
@@ -332,9 +325,9 @@ export class Engine {
     const resolveConnection = (role: string, required: boolean): ConnectionFull | undefined => {
       const req = def.connections?.[role];
       if (!req) throw new Error(`A automação "${def.id}" não declara o papel de conexão "${role}"`);
-      const connId = instance?.connections[role];
+      const connId = settings.connections[role];
       if (!connId) {
-        if (required && !req.optional) throw new Error(instance ? `A instância "${instance.id}" não tem a conexão "${role}" configurada` : `Execução avulsa sem instância: informe as credenciais na entrada (papel "${role}")`);
+        if (required && !req.optional) throw new Error(`A automação "${def.id}" não tem a conexão "${role}" configurada (ligue uma Conexão no painel ou envie as credenciais na entrada)`);
         return undefined;
       }
       const c = this.d.connections.get(connId);
@@ -348,7 +341,6 @@ export class Engine {
     return {
       runId: id,
       automationId: def.id,
-      instanceId: instance?.id,
       scope: p.scope,
       trigger: p.trigger,
       input: p.input,

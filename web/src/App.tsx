@@ -6,11 +6,10 @@ import { useMe } from './api/queries';
 import { Layout } from './components/Layout';
 import { ErrorBox, Spinner } from './components/ui';
 import { ApiError } from './api/client';
+import { AutomationDetail } from './pages/AutomationDetail';
 import { Automations } from './pages/Automations';
 import { Connections } from './pages/Connections';
 import { InboxPage } from './pages/Inbox';
-import { InstanceDetail } from './pages/InstanceDetail';
-import { Instances } from './pages/Instances';
 import { Login } from './pages/Login';
 import { Overview } from './pages/Overview';
 import { RunDetail } from './pages/RunDetail';
@@ -46,8 +45,7 @@ export function App() {
         <Route path="execucoes/:id" element={<RunDetail />} />
         <Route path="busca" element={<SearchPage />} />
         <Route path="automacoes" element={<Automations />} />
-        <Route path="instancias" element={<Instances />} />
-        <Route path="instancias/:id" element={<InstanceDetail />} />
+        <Route path="automacoes/:id" element={<AutomationDetail />} />
         <Route path="conexoes" element={<Connections />} />
         <Route path="entrada" element={<InboxPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />

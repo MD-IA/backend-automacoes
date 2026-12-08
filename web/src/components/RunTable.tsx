@@ -52,7 +52,7 @@ export function RunTable({ runs, compact, showAutomation = true }: { runs: RunSu
                 </Link>
               </td>
               {showAutomation && <td className="max-w-[220px] truncate px-3 py-2.5 font-medium" title={r.automationName}>{r.automationName}</td>}
-              <td className="max-w-[200px] truncate px-3 py-2.5 text-muted" title={r.instanceName ?? r.scope ?? ''}>{r.scope ?? r.instanceName ?? '—'}</td>
+              <td className="max-w-[200px] truncate px-3 py-2.5 text-muted" title={r.scope ?? ''}>{r.scope ?? '—'}</td>
               {!compact && <td className="hidden px-3 py-2.5 text-muted md:table-cell">{TRIGGER_LABEL[r.trigger] ?? r.trigger}</td>}
               <td className="px-3 py-2.5 whitespace-nowrap text-muted" title={formatShort(r.createdAt)}>{relativeTime(r.createdAt)}</td>
               {!compact && <td className="hidden px-3 py-2.5 text-right whitespace-nowrap text-muted tabular sm:table-cell">{formatDuration(r.durationMs)}</td>}
@@ -78,7 +78,7 @@ export function RunList({ runs }: { runs: RunSummary[] }) {
             <span className="pt-0.5"><StatusBadge status={r.status} /></span>
             <span className="min-w-0 flex-1">
               <span className="block truncate font-medium">{r.automationName}</span>
-              <span className="block truncate text-xs text-muted">{r.scope ?? r.instanceName ?? '—'}{r.error ? ` · ${r.error}` : ''}</span>
+              <span className="block truncate text-xs text-muted">{r.scope ?? '—'}{r.error ? ` · ${r.error}` : ''}</span>
             </span>
             <span className="shrink-0 text-right text-xs text-muted">
               <span className="block">{relativeTime(r.createdAt)}</span>

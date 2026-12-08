@@ -7,8 +7,6 @@ export interface RunSummary {
   id: string;
   automationId: string;
   automationName: string;
-  instanceId: string | null;
-  instanceName: string | null;
   scope: string | null;
   trigger: TriggerType;
   status: RunStatus;
@@ -29,7 +27,6 @@ export interface RunDetail extends RunSummary {
   result: unknown;
   parentRunId: string | null;
   eventCounts: Partial<Record<EventLevel, number>>;
-  inbound: boolean;
   live: boolean;
 }
 
@@ -83,7 +80,7 @@ export interface Overview {
     lastRun: RunSummary | null;
     successRate7d: number | null;
     runs7d: number;
-    instances: { total: number; enabled: number };
+    enabled: boolean;
     nextRunAt: number | null;
   }>;
   inbox: Record<string, number>;
@@ -106,6 +103,7 @@ export interface JsonSchema {
   anyOf?: JsonSchema[];
 }
 
+/** Uma automação com a sua configuração e o seu webhook de entrada (toda automação tem um). */
 export interface AutomationInfo {
   id: string;
   name: string;
@@ -113,29 +111,19 @@ export interface AutomationInfo {
   version: string;
   inputSchema: JsonSchema | null;
   configSchema: JsonSchema | null;
+  /** Papéis de conexão que a automação exige. */
   connections: Record<string, { systems: string[]; optional?: boolean; description?: string }>;
-  triggers: { schedule: boolean; inbound: boolean; webhooks: string[] };
-  instances: number;
-  lastRun: RunSummary | null;
-}
-
-export interface InstanceView {
-  id: string;
-  automationId: string;
-  automationName: string;
-  name: string;
-  scope: string | null;
+  triggers: { schedule: boolean; webhooks: string[] };
   enabled: boolean;
   config: Record<string, unknown>;
-  connections: Record<string, string>;
+  /** papel -> id da Conexão usada quando o corpo do webhook não traz credenciais */
+  connectionLinks: Record<string, string>;
   scheduleCron: string | null;
   scheduleTz: string;
   nextRunAt: number | null;
-  createdAt: number;
   updatedAt: number;
   lastRun: RunSummary | null;
-  inbound: boolean;
-  webhookPath: string | null;
+  webhookPath: string;
 }
 
 export interface ConnectionView {
@@ -151,8 +139,8 @@ export interface ConnectionView {
 
 export interface InboxRow {
   id: number;
-  instanceId: string;
-  instanceName: string | null;
+  automationId: string;
+  automationName: string;
   idempotencyKey: string | null;
   status: 'pending' | 'processing' | 'done' | 'ignored' | 'failed';
   attempts: number;

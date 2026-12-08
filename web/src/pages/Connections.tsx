@@ -39,7 +39,7 @@ export function Connections() {
                     <td className="px-4 py-3"><p className="font-medium">{c.name}</p><p className="font-mono text-xs text-muted">{c.id}</p></td>
                     <td className="px-3 py-3"><span className="rounded-full bg-surface-2 px-2 py-0.5 text-xs font-medium">{c.system}</span></td>
                     <td className="hidden px-3 py-3 md:table-cell"><span className="text-xs text-muted">{c.secretKeys.map((k) => `${k} ••••••••`).join(' · ')}</span></td>
-                    <td className="px-3 py-3 text-[13px]">{c.usedBy.length ? c.usedBy.map((u, i) => <span key={u}>{i > 0 && ', '}<Link to={`/instancias/${u}`} className="text-accent hover:underline">{u}</Link></span>) : <span className="text-muted">ninguém</span>}</td>
+                    <td className="px-3 py-3 text-[13px]">{c.usedBy.length ? c.usedBy.map((u, i) => <span key={u}>{i > 0 && ', '}<Link to={`/automacoes/${u}`} className="text-accent hover:underline">{u}</Link></span>) : <span className="text-muted">ninguém</span>}</td>
                     <td className="hidden px-3 py-3 text-muted sm:table-cell">{relativeTime(c.updatedAt)}</td>
                     <td className="px-3 py-3 text-right whitespace-nowrap"><IconButton label="Editar" onClick={() => setEdit(c)}><Pencil size={15} /></IconButton><IconButton label="Excluir" onClick={() => (setDelError(null), setDel(c))}><Trash2 size={15} /></IconButton></td>
                   </tr>

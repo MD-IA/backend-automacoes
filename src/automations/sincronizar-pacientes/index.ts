@@ -11,11 +11,11 @@ import { runSync, SKIP_TEXT } from './pipeline.js';
 const Prontuario = z.enum(PRONTUARIO_IDS as [ProntuarioId, ...ProntuarioId[]]);
 
 const Input = z.object({
-  /** Qual prontuário. Se faltar, vem da config da instância ou do sistema da Conexão. */
-  prontuario: Prontuario.optional().meta({ title: 'Prontuário', description: 'Vazio = usa o da instância (ou o sistema da conexão).' }),
-  /** Credenciais na entrada (jeito do Painel). Sem elas, usa as Conexões da instância. */
-  api_token: z.string().trim().min(1).optional().meta({ title: 'Token do prontuário', description: 'Vazio = usa a Conexão da instância.' }),
-  crm_api_token: z.string().trim().min(1).optional().meta({ title: 'Token do CRM', description: 'Vazio = usa a Conexão da instância.' }),
+  /** Qual prontuário. Se faltar, vem da configuração da automação ou do sistema da Conexão. */
+  prontuario: Prontuario.optional().meta({ title: 'Prontuário', description: 'Vazio = usa o da configuração (ou o sistema da conexão).' }),
+  /** Credenciais na entrada (jeito do Painel). Sem elas, usa as Conexões ligadas à automação. */
+  api_token: z.string().trim().min(1).optional().meta({ title: 'Token do prontuário', description: 'Vazio = usa a Conexão ligada à automação.' }),
+  crm_api_token: z.string().trim().min(1).optional().meta({ title: 'Token do CRM', description: 'Vazio = usa a Conexão ligada à automação.' }),
   conta_id: z.string().trim().min(1).optional().meta({ title: 'Id da conta (Painel)' }),
   automation_id: z.string().trim().min(1).optional().meta({ title: 'Id da automação (Painel)' }),
   /** Teste: busca e envia só N contatos válidos (1–100). */
@@ -48,6 +48,20 @@ function painelRoute(path: string, prontuario?: ProntuarioId): WebhookRoute {
   };
 }
 
+/**
+ * Webhook de entrada /hooks/<id>/<token>: o corpo é o mesmo do Painel (`prontuario_type` ou `prontuario`),
+ * mas as credenciais são opcionais, porque podem vir das Conexões ligadas à automação.
+ */
+function inboundBody(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ValidationError('O corpo precisa ser um objeto JSON');
+  const body = raw as Record<string, unknown>;
+  const { prontuario_type: declared, ...rest } = body;
+  const tipo = body.prontuario ?? declared;
+  if (tipo === undefined) return rest;
+  if (!isProntuarioId(tipo)) throw new ValidationError(`prontuario_type inválido: use ${PRONTUARIO_IDS.join(', ')}`);
+  return { ...rest, prontuario: tipo };
+}
+
 const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 
 export default defineAutomation({
@@ -65,12 +79,13 @@ export default defineAutomation({
   scopeOf: (i) => i.conta_id,
   // Uma sincronização por clínica+prontuário por vez (o Painel recebe 409 se já houver uma rodando)
   concurrency: {
-    key: ({ input, config, scope, instanceId }) => `${input.prontuario ?? config.prontuario ?? 'auto'}:${scope ?? instanceId ?? sha(input.crm_api_token ?? input.api_token ?? '')}`,
+    key: ({ input, config, scope }) => `${input.prontuario ?? config.prontuario ?? 'auto'}:${scope ?? sha(input.crm_api_token ?? input.api_token ?? '')}`,
     onConflict: 'reject',
   },
   timeoutMs: 8 * 3600_000,
   triggers: {
     schedule: true,
+    inbound: { map: inboundBody },
     webhooks: [painelRoute('importacao-fgw', 'feegow'), painelRoute('importacao-amplimed', 'amplimed'), painelRoute('importacao-all4clinic', 'all4clinic'), painelRoute('importacao-asasaude', 'asasaude'), painelRoute('sync')],
   },
 
@@ -78,7 +93,7 @@ export default defineAutomation({
     const { input, config } = ctx;
     const prontConn = ctx.tryConnection('prontuario');
     const prontuario = input.prontuario ?? config.prontuario ?? (prontConn && isProntuarioId(prontConn.system) ? prontConn.system : undefined);
-    if (!prontuario) throw new Error('Informe o prontuário: na entrada, na config da instância ou pelo sistema da Conexão "prontuario"');
+    if (!prontuario) throw new Error('Informe o prontuário: no corpo do webhook, na configuração da automação ou pelo sistema da Conexão "prontuario"');
 
     const apiToken = input.api_token ?? prontConn?.secrets.token;
     if (!apiToken) throw new Error('Sem token do prontuário: envie api_token ou ligue uma Conexão no papel "prontuario" (segredo "token")');
