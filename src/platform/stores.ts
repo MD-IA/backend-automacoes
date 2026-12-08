@@ -619,7 +619,7 @@ export class RunsStore {
   /** Erros dos itens que falharam, já agrupados pelo banco (texto exato), com quando apareceram e até 5 exemplos. */
   failedItemGroups(runId: string): Array<{ error: string; n: number; firstAt: number; lastAt: number; samples: Array<{ key: string; label: string | null }> }> {
     const groups = this.db.all<{ error: string; n: number; first_at: number; last_at: number }>(
-      "SELECT COALESCE(error, '(sem mensagem)') AS error, COUNT(*) AS n, MIN(ts) AS first_at, MAX(ts) AS last_at FROM run_items WHERE run_id = ? AND status = 'failed' GROUP BY 1 ORDER BY n DESC LIMIT 200",
+      "SELECT COALESCE(error, '(sem mensagem)') AS error, COUNT(*) AS n, MIN(ts) AS first_at, MAX(ts) AS last_at, MIN(id) AS first_id FROM run_items WHERE run_id = ? AND status = 'failed' GROUP BY 1 ORDER BY n DESC, first_id LIMIT 200",
       runId,
     );
     return groups.map((g) => ({

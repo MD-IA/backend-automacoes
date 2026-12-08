@@ -11,6 +11,7 @@ import { defineAutomation } from '../src/platform/automation.js';
 import { createPlatform, type Platform } from '../src/platform/platform.js';
 import { Registry } from '../src/platform/registry.js';
 import { createApp } from '../src/server.js';
+import { config as appConfig } from '../src/config.js';
 
 const DAY = 86_400_000;
 const webDir = mkdtempSync(join(tmpdir(), 'web-'));
@@ -423,6 +424,10 @@ test('instâncias: criar (id por slug, único), validar, editar, ligar/desligar,
 test('conexões: nunca devolvem segredos; mesclam ao editar; recusam apagar em uso; sem chave mestra dá 503', async () => {
   const t = await boot();
   const c = await withUser(t);
+  appConfig.crmAllowedHosts.push('crm.test');
+  const evil = await c.call('POST', '/api/connections', { system: 'InfiniteCRM', name: 'Mau', secrets: { token: 'x' }, config: { baseUrl: 'https://coletor.atacante.test' } });
+  assert.equal(evil.status, 400, 'URL do CRM fora da lista é recusada (o token iria para outro servidor)');
+  assert.match(evil.json.error, /não permitido/);
   const created = await c.call('POST', '/api/connections', { system: 'InfiniteCRM', name: 'CRM da Clínica X', secrets: { token: 'pn_segredo_muito_secreto' }, config: { baseUrl: 'https://crm.test' } });
   assert.equal(created.status, 201);
   assert.equal(created.json.id, 'infinitecrm-crm-da-clinica-x');

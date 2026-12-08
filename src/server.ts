@@ -4,7 +4,7 @@ import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleApi } from './api.js';
 import { LoginLimiter } from './platform/auth.js';
-import { ConflictError, ValidationError } from './platform/engine.js';
+import { ConflictError, ShuttingDownError, ValidationError } from './platform/engine.js';
 import type { Platform } from './platform/platform.js';
 import type { RunRow } from './platform/stores.js';
 import { HttpFail, readJson, safeEqual, send } from './server-util.js';
@@ -46,26 +46,34 @@ function defaultWebDir(): string | undefined {
 
 /**
  * Rotas:
- *  GET  /health
+ *  GET  /health                          -> processo vivo (liveness)
+ *  GET  /health/ready                    -> pronto: banco aceita escrita e agendador girando (readiness; usado pelo Docker)
  *  /api/*                                 -> API da interface (login por cookie de sessão + CSRF)
  *  POST /webhook/<caminho> e POST /sync   -> gatilhos "avulsos" declarados pelas automações (ex.: o Painel). Header x-webhook-secret.
  *  GET  /jobs/<id>                        -> status/resultado de uma execução (formato compatível com o Painel). Header x-webhook-secret.
- *  POST /hooks/<instância>/<token>        -> webhooks de entrada de sistemas externos (ex.: CRM). O token da instância é a autenticação.
+ *  POST /hooks/<instância>                -> webhooks de entrada de sistemas externos (ex.: CRM). Token da instância no header x-webhook-token.
+ *  POST /hooks/<instância>/<token>        -> o mesmo, com o token na URL (compatibilidade; a URL acaba em logs de proxy)
  *  GET  /*                                -> interface web (arquivos estáticos, com fallback para index.html)
  */
 export function createApp(opts: AppOptions): Server {
   const webDir = opts.webDir ?? defaultWebDir();
   const limiter = opts.limiter ?? new LoginLimiter();
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
     try {
       await handle(req, res, { ...opts, webDir, limiter });
     } catch (e) {
       if (e instanceof HttpFail) return send(res, e.status, { error: e.message, ...(e.extra ?? {}) });
+      // Deploy em andamento: o remetente deve tentar de novo em instantes (não é erro dele nem nosso)
+      if (e instanceof ShuttingDownError) return send(res, 503, { error: e.message }, { 'retry-after': '10' });
       console.error(JSON.stringify({ level: 'error', msg: 'erro não tratado no servidor', erro: e instanceof Error ? e.message : String(e) }));
       if (!res.headersSent) send(res, 500, { error: 'Erro interno' });
     }
   });
+  // Cliente lento não segura conexão para sempre (slowloris)
+  server.headersTimeout = 20_000;
+  server.requestTimeout = 60_000;
+  return server;
 }
 
 async function handle(req: IncomingMessage, res: ServerResponse, o: AppOptions & { limiter: LoginLimiter }) {
@@ -74,12 +82,19 @@ async function handle(req: IncomingMessage, res: ServerResponse, o: AppOptions &
   const path = url.pathname.replace(/\/+$/, '') || '/';
 
   if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true, automacoes: platform.registry.list().length });
+  if (req.method === 'GET' && path === '/health/ready') {
+    const r = platform.readiness();
+    return send(res, r.ok ? 200 : 503, r);
+  }
 
   if (path === '/api' || path.startsWith('/api/')) return handleApi(req, res, url, { platform, limiter: o.limiter });
 
   // ── webhooks de entrada: autenticados pelo token da própria instância ──
-  const hook = /^\/hooks\/([^/]+)\/([^/]+)$/.exec(path);
-  if (hook && req.method === 'POST') return inbound(req, res, platform, decodeURIComponent(hook[1]!), decodeURIComponent(hook[2]!));
+  const hook = /^\/hooks\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+  if (hook && req.method === 'POST') {
+    const token = hook[2] !== undefined ? decodeURIComponent(hook[2]) : String(req.headers['x-webhook-token'] ?? '');
+    return inbound(req, res, platform, decodeURIComponent(hook[1]!), token);
+  }
 
   // ── gatilhos avulsos e /jobs: segredo global ──
   const isLegacy = path === '/sync' || path.startsWith('/webhook/') || path.startsWith('/jobs/');
@@ -104,6 +119,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, o: AppOptions &
         return send(res, 202, { jobId: run.id, runId: run.id, status: 'running', automation: found.def.id, ...(prontuario ? { prontuario } : {}) });
       } catch (e) {
         if (e instanceof ConflictError) return send(res, 409, { error: e.message, jobId: e.runId });
+        if (e instanceof ShuttingDownError) return send(res, 503, { error: e.message }, { 'retry-after': '10' });
         if (e instanceof ValidationError) throw new HttpFail(400, e.message);
         throw e;
       }
