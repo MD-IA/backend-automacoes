@@ -32,7 +32,9 @@ test('fluxo completo Feegow: descarta inválidos, deduplica, envia com payload e
   assert.equal(report.synced, 3);
   assert.equal(report.status, 'ok');
   assert.equal(crmHttp.calls.length, 3);
-  assert.deepEqual(sleeps, [2000, 2000]); // pausa entre contatos, não depois do último
+  // pausa entre contatos, não depois do último; o ritmo desconta o tempo que a chamada já levou
+  assert.equal(sleeps.length, 2);
+  assert.ok(sleeps.every((ms) => ms > 1900 && ms <= 2000), String(sleeps));
 
   const first = crmHttp.calls[0]!;
   assert.equal(first.url, 'https://crm.test/core/v1/contact');

@@ -231,8 +231,14 @@ export class Engine {
    * Desligamento: pede para parar e espera até `timeoutMs` (inclusive automações que demoram a obedecer).
    * O que não terminar vira "interrompido" no próximo boot.
    */
-  async shutdown(timeoutMs = 25_000): Promise<void> {
+  /**
+   * Desligamento: recusa novas execuções, dá `graceMs` para as que estão perto do fim terminarem sozinhas,
+   * aborta o resto e espera até `timeoutMs` no total. Interromper é barato: a sincronização retoma de onde parou.
+   */
+  async shutdown(timeoutMs = 25_000, graceMs = 5_000): Promise<void> {
     this.closing = true;
+    const settled = Promise.allSettled([...this.pending]);
+    if (this.pending.size && graceMs > 0) await Promise.race([settled, new Promise((r) => setTimeout(r, Math.min(graceMs, timeoutMs)).unref())]);
     for (const rt of this.runtimes.values()) {
       rt.reason ??= 'shutdown';
       rt.ac.abort();
