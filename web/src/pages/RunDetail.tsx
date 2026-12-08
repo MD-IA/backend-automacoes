@@ -1,7 +1,7 @@
 import { AlertTriangle, ArrowLeft, ChevronDown, ChevronRight, Download, Radio, Search as SearchIcon, XCircle } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { useActions, useRun, useRunErrors, useRunEvents, useRunItems } from '../api/queries';
+import { useActions, useCan, useRun, useRunErrors, useRunEvents, useRunItems } from '../api/queries';
 import type { EventRow, ItemStatus, RunDetail as RunDetailData } from '../api/types';
 import { JsonView } from '../components/JsonView';
 import { ProgressBar } from '../components/RunTable';
@@ -21,6 +21,7 @@ export function RunDetail() {
   const run = useRun(id);
   const toast = useToast();
   const actions = useActions();
+  const can = useCan();
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [u, set] = useUrlState({ aba: '', q: '', nivel: '', tipo: '', is: '' });
   const r = run.data;
@@ -51,7 +52,7 @@ export function RunDetail() {
               <Mono>{r.id}</Mono><CopyButton text={r.id} label="" className="!px-1" />
             </p>
           </div>
-          {live && <Button variant="danger" size="sm" icon={<XCircle size={15} />} onClick={() => setConfirmCancel(true)}>Cancelar execução</Button>}
+ {live && can.operate && <Button variant="danger" size="sm" icon={<XCircle size={15} />} onClick={() => setConfirmCancel(true)}>Cancelar execução</Button>}
         </div>
 
         <div className="mt-4 grid gap-x-8 gap-y-3 border-t pt-4 sm:grid-cols-2 lg:grid-cols-4">

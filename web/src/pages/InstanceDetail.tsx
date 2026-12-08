@@ -1,7 +1,7 @@
 import { ArrowLeft, KeyRound, Pencil, Play, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useActions, useConnections, useInbox, useInstance, useRuns } from '../api/queries';
+import { useActions, useCan, useConnections, useInbox, useInstance, useRuns } from '../api/queries';
 import { InstanceFormModal } from '../components/InstanceForm';
 import { JsonView } from '../components/JsonView';
 import { RunTable } from '../components/RunTable';
@@ -19,6 +19,7 @@ export function InstanceDetail() {
   const connections = useConnections();
   const inbox = useInbox({ instance: id, limit: 5, offset: 0 });
   const { enableInstance, deleteInstance, rotateToken } = useActions();
+  const can = useCan();
   const toast = useToast();
   const nav = useNavigate();
   const [edit, setEdit] = useState(false);
@@ -41,10 +42,10 @@ export function InstanceDetail() {
           <p className="mt-0.5 text-sm text-muted">{i.automationName}{i.scope ? ` · ${i.scope}` : ''} · <Mono>{i.id}</Mono></p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <label className="mr-1 flex items-center gap-2 text-sm"><Toggle checked={i.enabled} label={i.enabled ? 'Desligar' : 'Ligar'} onChange={(v) => enableInstance.mutate({ id: i.id, enabled: v }, { onSuccess: () => toast.ok(v ? 'Instância ligada.' : 'Instância desligada.'), onError: (e) => toast.error(e.message) })} />{i.enabled ? 'Ligada' : 'Desligada'}</label>
-          <Button variant="primary" icon={<Play size={15} />} onClick={() => setRun(true)}>Executar agora</Button>
-          <Button icon={<Pencil size={15} />} onClick={() => setEdit(true)}>Editar</Button>
-          <Button variant="ghost" icon={<Trash2 size={15} />} onClick={() => setDel(true)} aria-label="Excluir instância" />
+          <label className="mr-1 flex items-center gap-2 text-sm"><Toggle checked={i.enabled} disabled={!can.operate} label={i.enabled ? 'Desligar' : 'Ligar'} onChange={(v) => enableInstance.mutate({ id: i.id, enabled: v }, { onSuccess: () => toast.ok(v ? 'Instância ligada.' : 'Instância desligada.'), onError: (e) => toast.error(e.message) })} />{i.enabled ? 'Ligada' : 'Desligada'}</label>
+          {can.operate && <Button variant="primary" icon={<Play size={15} />} onClick={() => setRun(true)}>Executar agora</Button>}
+          {can.admin && <Button icon={<Pencil size={15} />} onClick={() => setEdit(true)}>Editar</Button>}
+          {can.admin && <Button variant="ghost" icon={<Trash2 size={15} />} onClick={() => setDel(true)} aria-label="Excluir instância" />}
         </div>
       </div>
 
@@ -66,8 +67,16 @@ export function InstanceDetail() {
             <p className="text-sm text-muted">Cadastre esta URL no sistema que vai enviar os eventos (método <Mono>POST</Mono>, corpo JSON). Cada chamada é gravada e processada em segundo plano.</p>
             <div className="mt-3 flex items-center gap-2 rounded-lg border bg-surface-2 p-2"><Mono className="min-w-0 flex-1 break-all">{url}</Mono><CopyButton text={url} /></div>
             <p className="mt-2 text-xs text-[var(--st-partial-fg)]">O final da URL é a senha deste webhook. Não compartilhe. {!i.enabled && 'Instância desligada: os eventos chegam, mas são ignorados.'}</p>
-            <Button className="mt-3" size="sm" icon={<KeyRound size={14} />} onClick={() => setRot(true)}>Gerar novo token</Button>
+            {i.webhookToken && (
+              <details className="mt-2 text-xs text-muted">
+                <summary className="cursor-pointer">Preferível, se o remetente aceitar header: token fora da URL</summary>
+                <p className="mt-1.5">URL: <Mono>{`${location.origin}/hooks/${i.id}`}</Mono> com o header <Mono>x-webhook-token</Mono> = <Mono className="break-all">{i.webhookToken}</Mono>. Assim o token não aparece em logs de proxy.</p>
+              </details>
+            )}
+            {can.admin && <Button className="mt-3" size="sm" icon={<KeyRound size={14} />} onClick={() => setRot(true)}>Gerar novo token</Button>}
           </Card>
+        ) : i.inbound ? (
+          <Card><SectionTitle>Webhook de entrada</SectionTitle><p className="text-sm text-muted">Esta instância recebe webhooks. A URL (que contém o token de acesso) só é exibida para administradores.</p></Card>
         ) : (
           <Card><SectionTitle>Gatilhos</SectionTitle><p className="text-sm text-muted">{i.scheduleCron ? 'Roda pelo agendamento ao lado' : 'Esta instância não tem agendamento'}; também pode ser executada manualmente ou, se a automação aceitar, por webhook do Painel.</p></Card>
         )}

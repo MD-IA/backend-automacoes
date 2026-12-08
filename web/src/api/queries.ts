@@ -1,7 +1,7 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { setTimezone } from '../lib/format';
 import { del, get, patch, post, qs, setCsrf } from './client';
-import type { AutomationInfo, ConnectionView, ErrorGroup, EventRow, InboxRow, InstanceView, ItemRow, ItemStatus, Me, Overview, Page, RunDetail, RunSummary, SearchHit } from './types';
+import type { AuditEntry, AutomationInfo, ConnectionView, ErrorGroup, EventRow, InboxRow, InstanceView, ItemRow, ItemStatus, Me, Overview, Page, RunDetail, RunSummary, SearchHit } from './types';
 
 const LIVE = new Set(['running', 'queued']);
 
@@ -43,21 +43,49 @@ export const useRun = (id: string) =>
     refetchInterval: (q) => (q.state.data && (LIVE.has(q.state.data.status) || q.state.data.live) ? 2000 : false),
   });
 
-export const useRunEvents = (id: string, p: { level?: string; kind?: string; q?: string }, live: boolean) =>
-  useQuery({
-    queryKey: ['run-events', id, p],
-    queryFn: () => get<{ items: EventRow[]; lastId: number }>(`/api/runs/${id}/events` + qs({ ...p, limit: 3000 })),
+/**
+ * Busca incremental: enquanto a execução roda, cada atualização pede só o que chegou depois do último id
+ * (`after`) e junta ao que já está na tela, em vez de baixar milhares de linhas a cada 2 s.
+ */
+async function incremental<T extends { id: number }>(qc: QueryClient, key: unknown[], url: (after: number) => string, cap: number) {
+  const prev = qc.getQueryData<{ items: T[]; lastId: number }>(key);
+  const after = prev?.lastId ?? 0;
+  const r = await get<{ items: T[]; lastId: number }>(url(after));
+  if (!prev || after === 0) return r;
+  const items = prev.items.concat(r.items);
+  return { items: items.length > cap ? items.slice(items.length - cap) : items, lastId: r.lastId || prev.lastId };
+}
+
+export const useRunEvents = (id: string, p: { level?: string; kind?: string; q?: string }, live: boolean) => {
+  const qc = useQueryClient();
+  const key = ['run-events', id, p];
+  return useQuery({
+    queryKey: key,
+    queryFn: () => incremental<EventRow>(qc, key, (after) => `/api/runs/${id}/events` + qs({ ...p, after: after || undefined, limit: 3000 }), 5000),
     refetchInterval: live ? 2000 : false,
     placeholderData: keepPreviousData,
   });
+};
 
-export const useRunItems = (id: string, p: { status?: ItemStatus; q?: string }, live: boolean) =>
-  useQuery({
-    queryKey: ['run-items', id, p],
-    queryFn: () => get<{ items: ItemRow[]; lastId: number }>(`/api/runs/${id}/items` + qs({ ...p, limit: 2000 })),
+export const useRunItems = (id: string, p: { status?: ItemStatus; q?: string }, live: boolean) => {
+  const qc = useQueryClient();
+  const key = ['run-items', id, p];
+  return useQuery({
+    queryKey: key,
+    queryFn: () => incremental<ItemRow>(qc, key, (after) => `/api/runs/${id}/items` + qs({ ...p, after: after || undefined, limit: 2000 }), 5000),
     refetchInterval: live ? 3000 : false,
     placeholderData: keepPreviousData,
   });
+};
+
+export const useAudit = (p: { user?: string; action?: string }) =>
+  useQuery({ queryKey: ['audit', p], queryFn: () => get<{ items: AuditEntry[]; nextBefore: number | null }>('/api/audit' + qs({ ...p, limit: 300 })), refetchInterval: 30_000, placeholderData: keepPreviousData });
+
+/** O que o perfil do usuário logado pode fazer (o servidor confere de novo; isto só esconde botões). */
+export function useCan() {
+  const role = useMe().data?.user.role ?? 'viewer';
+  return { operate: role === 'admin' || role === 'operator', admin: role === 'admin', role };
+}
 
 export const useRunErrors = (id: string, live: boolean) =>
   useQuery({ queryKey: ['run-errors', id], queryFn: () => get<{ items: ErrorGroup[] }>(`/api/runs/${id}/errors`), refetchInterval: live ? 4000 : false });

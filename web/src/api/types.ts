@@ -136,6 +136,7 @@ export interface InstanceView {
   lastRun: RunSummary | null;
   inbound: boolean;
   webhookPath: string | null;
+  webhookToken: string | null;
 }
 
 export interface ConnectionView {
@@ -185,9 +186,21 @@ export interface SearchHit {
   error?: string | null;
 }
 
+export type Role = 'admin' | 'operator' | 'viewer';
 export interface Me {
-  user: { id: number; username: string };
+  user: { id: number; username: string; role: Role; mfa: boolean };
   csrf: string;
   timezone: string;
   retentionDays: number;
+}
+
+export interface AuditEntry {
+  id: number;
+  ts: number;
+  userId: number | null;
+  username: string | null;
+  ip: string | null;
+  action: string;
+  target: string | null;
+  details: unknown;
 }

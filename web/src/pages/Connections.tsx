@@ -1,7 +1,7 @@
 import { AlertTriangle, Pencil, Plug, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useActions, useAutomations, useConnections } from '../api/queries';
+import { useActions, useCan, useAutomations, useConnections } from '../api/queries';
 import type { ConnectionView } from '../api/types';
 import { useToast } from '../components/Toast';
 import { Button, Card, ConfirmDialog, EmptyState, ErrorBox, Field, IconButton, Input, Modal, Mono, PageHeader, Skeleton, Textarea } from '../components/ui';
@@ -12,6 +12,7 @@ export function Connections() {
   useTitle('Conexões');
   const { data, error, isLoading, refetch } = useConnections();
   const { deleteConnection } = useActions();
+  const can = useCan();
   const toast = useToast();
   const [edit, setEdit] = useState<ConnectionView | 'new' | null>(null);
   const [del, setDel] = useState<ConnectionView | null>(null);
@@ -19,7 +20,7 @@ export function Connections() {
 
   return (
     <>
-      <PageHeader title="Conexões" subtitle="Credenciais dos sistemas externos (prontuários, CRM). Ficam criptografadas e os valores nunca são exibidos de volta." actions={<Button variant="primary" icon={<Plus size={15} />} onClick={() => setEdit('new')}>Nova conexão</Button>} />
+      <PageHeader title="Conexões" subtitle="Credenciais dos sistemas externos (prontuários, CRM). Ficam criptografadas e os valores nunca são exibidos de volta." actions={can.admin ? <Button variant="primary" icon={<Plus size={15} />} onClick={() => setEdit('new')}>Nova conexão</Button> : undefined} />
       {data && !data.keyConfigured && (
         <div className="mb-4 flex gap-2.5 rounded-xl border border-[var(--st-failed-dot)]/30 bg-[var(--st-failed-bg)] px-4 py-3 text-sm text-[var(--st-failed-fg)]">
           <AlertTriangle size={17} className="mt-0.5 shrink-0" />
@@ -28,7 +29,7 @@ export function Connections() {
       )}
       <Card pad={false}>
         {error ? <div className="p-4"><ErrorBox error={error} onRetry={() => refetch()} /></div> : isLoading ? <div className="space-y-2 p-4">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-12" />)}</div> : !data?.items.length ? (
-          <EmptyState icon={<Plug size={20} />} title="Nenhuma conexão cadastrada" action={<Button variant="primary" icon={<Plus size={15} />} onClick={() => setEdit('new')}>Cadastrar a primeira</Button>}>Cadastre o token do prontuário e do CRM de cada clínica para as automações rodarem sozinhas.</EmptyState>
+          <EmptyState icon={<Plug size={20} />} title="Nenhuma conexão cadastrada" action={can.admin ? <Button variant="primary" icon={<Plus size={15} />} onClick={() => setEdit('new')}>Cadastrar a primeira</Button> : undefined}>Cadastre o token do prontuário e do CRM de cada clínica para as automações rodarem sozinhas.</EmptyState>
         ) : (
           <div className="scroll-thin overflow-x-auto">
             <table className="w-full text-sm">
@@ -41,7 +42,7 @@ export function Connections() {
                     <td className="hidden px-3 py-3 md:table-cell"><span className="text-xs text-muted">{c.secretKeys.map((k) => `${k} ••••••••`).join(' · ')}</span></td>
                     <td className="px-3 py-3 text-[13px]">{c.usedBy.length ? c.usedBy.map((u, i) => <span key={u}>{i > 0 && ', '}<Link to={`/instancias/${u}`} className="text-accent hover:underline">{u}</Link></span>) : <span className="text-muted">ninguém</span>}</td>
                     <td className="hidden px-3 py-3 text-muted sm:table-cell">{relativeTime(c.updatedAt)}</td>
-                    <td className="px-3 py-3 text-right whitespace-nowrap"><IconButton label="Editar" onClick={() => setEdit(c)}><Pencil size={15} /></IconButton><IconButton label="Excluir" onClick={() => (setDelError(null), setDel(c))}><Trash2 size={15} /></IconButton></td>
+                    <td className="px-3 py-3 text-right whitespace-nowrap">{can.admin && (<><IconButton label="Editar" onClick={() => setEdit(c)}><Pencil size={15} /></IconButton><IconButton label="Excluir" onClick={() => (setDelError(null), setDel(c))}><Trash2 size={15} /></IconButton></>)}</td>
                   </tr>
                 ))}
               </tbody>

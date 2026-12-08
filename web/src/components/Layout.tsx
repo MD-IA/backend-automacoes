@@ -1,4 +1,4 @@
-import { Activity, Boxes, ChevronDown, Inbox, KeyRound, LayoutDashboard, LogOut, Menu, Monitor, Moon, Plug, Search, Sun, Workflow, X } from 'lucide-react';
+import { Activity, Boxes, ChevronDown, Inbox, KeyRound, LayoutDashboard, LogOut, Menu, Monitor, Moon, Plug, Search, ShieldCheck, Sun, Workflow, X } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { ApiError, post, setCsrf } from '../api/client';
@@ -17,7 +17,9 @@ const NAV = [
   { to: '/instancias', label: 'Instâncias', icon: Boxes },
   { to: '/conexoes', label: 'Conexões', icon: Plug },
   { to: '/entrada', label: 'Webhooks recebidos', icon: Inbox },
+  { to: '/auditoria', label: 'Auditoria', icon: ShieldCheck, admin: true },
 ];
+const ROLE_LABEL: Record<string, string> = { admin: 'Administrador', operator: 'Operador', viewer: 'Somente leitura' };
 
 export function Layout() {
   const [drawer, setDrawer] = useState(false);
@@ -38,7 +40,7 @@ export function Layout() {
           </IconButton>
         </div>
         <nav className="scroll-thin flex-1 space-y-0.5 overflow-y-auto px-2.5 py-2">
-          {NAV.map((n) => (
+          {NAV.filter((n) => !n.admin || me.data?.user.role === 'admin').map((n) => (
             <NavLink key={n.to} to={n.to} end={n.end} className={({ isActive }) => cn('flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors', isActive ? 'bg-accent-soft text-accent' : 'text-muted hover:bg-surface-2 hover:text-fg')}>
               <n.icon size={17} />
               {n.label}
@@ -118,6 +120,10 @@ function UserMenu() {
       </button>
       {open && (
         <div role="menu" className="slide-in absolute right-0 mt-2 w-64 rounded-xl border bg-surface p-3 shadow-[var(--shadow-lg)]">
+          <p className="px-1 text-sm font-medium">{name}</p>
+          <p className="px-1 pb-3 text-xs text-muted">
+            {ROLE_LABEL[data?.user.role ?? ''] ?? data?.user.role} · {data?.user.mfa ? 'MFA ligado' : 'sem MFA'}
+          </p>
           <p className="px-1 pb-2 text-xs text-muted">Tema</p>
           <ThemeSwitch value={theme} onChange={setTheme} />
           <div className="my-3 border-t" />

@@ -14,9 +14,13 @@ export function Login() {
   const status = useStatus();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
+  const [needCode, setNeedCode] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const next = params.get('next') && params.get('next')!.startsWith('/') ? params.get('next')! : '/';
+  // Só caminhos internos: "//site.com" ou "/\\site.com" levariam o usuário para fora depois do login (open redirect)
+  const rawNext = params.get('next') ?? '';
+  const next = /^\/(?![/\\])/.test(rawNext) ? rawNext : '/';
 
   if (me.data) return <Navigate to={next} replace />;
 
@@ -25,11 +29,17 @@ export function Login() {
     setBusy(true);
     setError(null);
     try {
-      const r = await post<{ csrf: string }>('/api/login', { username, password });
+      const r = await post<{ csrf: string }>('/api/login', { username, password, code: needCode ? code : undefined });
       setCsrf(r.csrf);
       await qc.invalidateQueries({ queryKey: ['me'] });
       nav(next, { replace: true });
     } catch (err) {
+      if (err instanceof ApiError && err.extra.mfaRequired === true) {
+        if (needCode) setError(err.message);
+        setNeedCode(true);
+        setCode('');
+        return;
+      }
       setError(err instanceof ApiError ? err.message : 'Não foi possível entrar');
     } finally {
       setBusy(false);
@@ -50,13 +60,30 @@ export function Login() {
         </div>
         <form onSubmit={submit} className="space-y-4 rounded-2xl border bg-surface p-5 shadow-[var(--shadow)]">
           <Field label="Usuário">{(id) => <Input id={id} autoFocus autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} />}</Field>
-          <Field label="Senha">{(id) => <Input id={id} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />}</Field>
+          <Field label="Senha">{(id) => <Input id={id} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} readOnly={needCode} />}</Field>
+          {needCode && (
+            <Field label="Código do aplicativo autenticador">
+              {(id) => (
+                <Input
+                  id={id}
+                  autoFocus
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  pattern="[0-9 ]*"
+                  maxLength={7}
+                  placeholder="123 456"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value.replace(/[^\d ]/g, ''))}
+                />
+              )}
+            </Field>
+          )}
           {error && (
             <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">
               {error}
             </p>
           )}
-          <Button type="submit" variant="primary" className="w-full" loading={busy} disabled={!username || !password}>
+          <Button type="submit" variant="primary" className="w-full" loading={busy} disabled={!username || !password || (needCode && code.replace(/\D/g, '').length !== 6)}>
             Entrar
           </Button>
         </form>

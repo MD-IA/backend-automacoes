@@ -19,7 +19,9 @@ export default defineAutomation({
   async run(ctx) {
     const url = ctx.input.url ?? ctx.config.url;
     if (!url) throw new Error('Informe a URL (na entrada ou na config da instância)');
-    const res = await ctx.step('Chamar a URL', () => ctx.http.request({ url }));
+    // A URL vem de quem configura a instância: não pode virar porta para a rede interna (SSRF),
+    // nem seguir redirecionamento para lá. 3xx é resposta válida (conferida contra statusEsperado).
+    const res = await ctx.step('Chamar a URL', () => ctx.http.request({ url, blockPrivateNetwork: true, redirect: 'manual' }));
     const ok = res.status === ctx.config.statusEsperado;
     ctx.item(url, ok ? 'ok' : 'failed', { label: url, detail: `status ${res.status}`, error: ok ? undefined : `esperado ${ctx.config.statusEsperado}` });
     return { status: ok ? 'ok' : 'partial', summary: { url, status: res.status } };

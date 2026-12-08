@@ -9,6 +9,7 @@ import { ApiError } from './api/client';
 import { Automations } from './pages/Automations';
 import { Connections } from './pages/Connections';
 import { InboxPage } from './pages/Inbox';
+import { AuditPage } from './pages/Audit';
 import { InstanceDetail } from './pages/InstanceDetail';
 import { Instances } from './pages/Instances';
 import { Login } from './pages/Login';
@@ -50,6 +51,7 @@ export function App() {
         <Route path="instancias/:id" element={<InstanceDetail />} />
         <Route path="conexoes" element={<Connections />} />
         <Route path="entrada" element={<InboxPage />} />
+        <Route path="auditoria" element={<AuditPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

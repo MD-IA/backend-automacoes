@@ -1,7 +1,7 @@
 import { Boxes, Play, Plus } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useActions, useAutomations, useInstances } from '../api/queries';
+import { useActions, useCan, useAutomations, useInstances } from '../api/queries';
 import type { InstanceView } from '../api/types';
 import { InstanceFormModal } from '../components/InstanceForm';
 import { RunNowModal } from '../components/RunNowModal';
@@ -17,6 +17,7 @@ export function Instances() {
   const automations = useAutomations();
   const { data, error, isLoading, refetch } = useInstances(f.automacao || undefined);
   const { enableInstance } = useActions();
+  const can = useCan();
   const toast = useToast();
   const nav = useNavigate();
   const [create, setCreate] = useState(false);
@@ -24,7 +25,7 @@ export function Instances() {
 
   return (
     <>
-      <PageHeader title="Instâncias" subtitle="Cada instância liga uma automação a uma clínica: quem, quando e com quais credenciais." actions={<Button variant="primary" icon={<Plus size={15} />} onClick={() => setCreate(true)}>Nova instância</Button>} />
+      <PageHeader title="Instâncias" subtitle="Cada instância liga uma automação a uma clínica: quem, quando e com quais credenciais." actions={can.admin ? <Button variant="primary" icon={<Plus size={15} />} onClick={() => setCreate(true)}>Nova instância</Button> : undefined} />
       <div className="mb-4 max-w-xs">
         <Select value={f.automacao} onChange={(e) => set({ automacao: e.target.value })} aria-label="Automação">
           <option value="">Todas as automações</option>
@@ -33,7 +34,7 @@ export function Instances() {
       </div>
       <Card pad={false}>
         {error ? <div className="p-4"><ErrorBox error={error} onRetry={() => refetch()} /></div> : isLoading ? <div className="space-y-2 p-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-12" />)}</div> : !data?.items.length ? (
-          <EmptyState icon={<Boxes size={20} />} title="Nenhuma instância" action={<Button variant="primary" icon={<Plus size={15} />} onClick={() => setCreate(true)}>Criar a primeira</Button>}>Crie uma instância para uma clínica rodar uma automação.</EmptyState>
+          <EmptyState icon={<Boxes size={20} />} title="Nenhuma instância" action={can.admin ? <Button variant="primary" icon={<Plus size={15} />} onClick={() => setCreate(true)}>Criar a primeira</Button> : undefined}>Crie uma instância para uma clínica rodar uma automação.</EmptyState>
         ) : (
           <div className="scroll-thin overflow-x-auto">
             <table className="w-full text-sm">
@@ -41,7 +42,7 @@ export function Instances() {
               <tbody>
                 {data.items.map((i) => (
                   <tr key={i.id} className="relative border-b last:border-0 hover:bg-hover">
-                    <td className="px-4 py-3"><span className="relative z-10"><Toggle checked={i.enabled} label={i.enabled ? 'Desligar' : 'Ligar'} onChange={(v) => enableInstance.mutate({ id: i.id, enabled: v }, { onSuccess: () => toast.ok(v ? 'Instância ligada.' : 'Instância desligada.'), onError: (e) => toast.error(e.message) })} /></span></td>
+                    <td className="px-4 py-3"><span className="relative z-10"><Toggle checked={i.enabled} disabled={!can.operate} label={i.enabled ? 'Desligar' : 'Ligar'} onChange={(v) => enableInstance.mutate({ id: i.id, enabled: v }, { onSuccess: () => toast.ok(v ? 'Instância ligada.' : 'Instância desligada.'), onError: (e) => toast.error(e.message) })} /></span></td>
                     <td className="px-3 py-3">
                       <Link to={`/instancias/${i.id}`} className="font-medium after:absolute after:inset-0 hover:text-accent">{i.name}</Link>
                       <p className="text-xs text-muted">{i.automationName}{i.scope ? ` · ${i.scope}` : ''}</p>
@@ -50,7 +51,7 @@ export function Instances() {
                       {i.scheduleCron ? <><p>{describeCron(i.scheduleCron)}</p><p className="text-xs text-muted">{i.enabled && i.nextRunAt ? `próxima ${relativeTime(i.nextRunAt)}` : i.enabled ? '' : 'pausado'}</p></> : <span className="text-muted">{i.inbound ? 'Recebe webhooks' : '—'}</span>}
                     </td>
                     <td className="px-3 py-3">{i.lastRun ? <div className="flex flex-col items-start gap-0.5"><StatusBadge status={i.lastRun.status} /><span className="text-xs text-muted">{relativeTime(i.lastRun.createdAt)}</span></div> : <span className="text-muted">—</span>}</td>
-                    <td className="px-3 py-3 text-right"><span className="relative z-10"><Button size="sm" icon={<Play size={13} />} onClick={() => setRunFor(i)}>Executar</Button></span></td>
+                    <td className="px-3 py-3 text-right"><span className="relative z-10">{can.operate && <Button size="sm" icon={<Play size={13} />} onClick={() => setRunFor(i)}>Executar</Button>}</span></td>
                   </tr>
                 ))}
               </tbody>

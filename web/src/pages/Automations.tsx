@@ -1,7 +1,7 @@
 import { Boxes, CalendarClock, Download, Plug, Plus, Workflow, Webhook } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useAutomations } from '../api/queries';
+import { useAutomations, useCan } from '../api/queries';
 import { InstanceFormModal } from '../components/InstanceForm';
 import { StatusBadge } from '../components/StatusBadge';
 import { Button, Card, EmptyState, ErrorBox, PageHeader, Skeleton } from '../components/ui';
@@ -16,6 +16,7 @@ export function Automations() {
   useTitle('Automações');
   const { data, error, isLoading, refetch } = useAutomations();
   const [create, setCreate] = useState<string | null>(null);
+  const can = useCan();
   const nav = useNavigate();
   return (
     <>
@@ -43,7 +44,7 @@ export function Automations() {
                 <div className="flex gap-1.5">
                   <Link to={`/execucoes?automation=${a.id}`} className="inline-flex h-8 items-center rounded-lg px-2.5 text-[13px] font-medium text-muted hover:bg-surface-2 hover:text-fg">Execuções</Link>
                   <Link to={`/instancias?automacao=${a.id}`} className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-muted hover:bg-surface-2 hover:text-fg"><Boxes size={14} />Instâncias</Link>
-                  <Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => setCreate(a.id)}>Nova instância</Button>
+                  {can.admin && <Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => setCreate(a.id)}>Nova instância</Button>}
                 </div>
               </div>
             </Card>
