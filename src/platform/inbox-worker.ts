@@ -1,5 +1,5 @@
 import type { Logger } from '../types.js';
-import { ConflictError, ValidationError, type Engine } from './engine.js';
+import { ConflictError, ShuttingDownError, ValidationError, type Engine } from './engine.js';
 import type { Registry } from './registry.js';
 import type { InboxRow, InboxStore, InstancesStore } from './stores.js';
 
@@ -12,6 +12,8 @@ export interface InboxWorkerDeps {
   tickMs?: number;
   /** Quantas entradas processa ao mesmo tempo. */
   concurrency?: number;
+  /** Chamado quando uma entrada esgota as tentativas (alertas). */
+  onExhausted?: (row: InboxRow, reason: string) => void;
 }
 
 const DEFAULT_ATTEMPTS = 3;
@@ -29,7 +31,7 @@ export class InboxWorker {
   constructor(private readonly d: InboxWorkerDeps) {}
 
   start(): void {
-    this.timer = setInterval(() => this.tick(), this.d.tickMs ?? 1000);
+    this.timer = setInterval(() => this.safeTick(), this.d.tickMs ?? 1000);
     this.timer.unref();
     this.kick();
   }
@@ -41,7 +43,15 @@ export class InboxWorker {
 
   /** Processa já, sem esperar o próximo ciclo (chamado quando chega um webhook). */
   kick(): void {
-    setImmediate(() => this.tick());
+    setImmediate(() => this.safeTick());
+  }
+
+  private safeTick(): void {
+    try {
+      this.tick();
+    } catch (e) {
+      this.d.log.error('Falha no ciclo da fila de entrada', { erro: e instanceof Error ? e.message : String(e) });
+    }
   }
 
   tick(now = Date.now()): void {
@@ -49,10 +59,15 @@ export class InboxWorker {
     if (free <= 0) return;
     for (const row of this.d.inbox.claim(free, now)) {
       this.busy++;
-      const p = this.process(row).finally(() => {
-        this.busy--;
-        this.inflight.delete(p);
-      });
+      const p = this.process(row)
+        .catch((e) => {
+          // Erro do próprio banco ao registrar o resultado: a entrada volta para a fila depois (recoverProcessing)
+          this.d.log.error('Falha ao processar entrada da fila', { entrada: row.id, erro: e instanceof Error ? e.message : String(e) });
+        })
+        .finally(() => {
+          this.busy--;
+          this.inflight.delete(p);
+        });
       this.inflight.add(p);
     }
   }
@@ -70,9 +85,12 @@ export class InboxWorker {
       const final = await done;
       if (final.status === 'ok' || final.status === 'partial') inbox.finish(row.id, { status: 'done', runId: run.id });
       else if (final.status === 'ignored') inbox.finish(row.id, { status: 'ignored', runId: run.id, reason: String((final.summary as { motivo?: string } | null)?.motivo ?? 'Nada a fazer') });
+      // Interrompida (deploy/reinício) não é culpa da entrada: tenta de novo sem gastar tentativa
+      else if (final.status === 'interrupted') inbox.retryAt(row.id, Date.now() + 5000, 'Execução interrompida (reinício do servidor): será refeita', run.id, true);
       else this.retryOrFail(row, def.triggers?.inbound, final.error ?? `Execução terminou como "${final.status}"`, run.id);
     } catch (e) {
       if (e instanceof ConflictError) return inbox.retryAt(row.id, Date.now() + 5000, 'Ocupado: aguardando a execução anterior', undefined, true);
+      if (e instanceof ShuttingDownError) return inbox.retryAt(row.id, Date.now() + 5000, 'Servidor reiniciando: será processada em seguida', undefined, true);
       if (e instanceof ValidationError) {
         engine.record(req, 'failed', `Entrada inválida: ${e.message}`);
         return inbox.finish(row.id, { status: 'failed', reason: `Entrada inválida: ${e.message}` }); // repetir não adianta
@@ -85,7 +103,13 @@ export class InboxWorker {
     const max = cfg?.maxAttempts ?? DEFAULT_ATTEMPTS;
     if (row.attempts >= max) {
       this.d.log.warn('Entrada esgotou as tentativas', { entrada: row.id, instancia: row.instanceId, motivo: reason });
-      return this.d.inbox.finish(row.id, { status: 'failed', runId, reason: `Falhou após ${row.attempts} tentativa(s): ${reason}` });
+      this.d.inbox.finish(row.id, { status: 'failed', runId, reason: `Falhou após ${row.attempts} tentativa(s): ${reason}` });
+      try {
+        this.d.onExhausted?.(row, reason);
+      } catch {
+        /* alerta é best-effort */
+      }
+      return;
     }
     this.d.inbox.retryAt(row.id, Date.now() + (cfg?.retryDelayMs ?? DEFAULT_RETRY_MS) * row.attempts, reason, runId);
   }

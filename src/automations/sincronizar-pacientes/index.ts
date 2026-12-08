@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { config as appConfig } from '../../config.js';
-import { InfiniteCrmClient } from '../../integrations/infinitecrm.js';
+import { assertAllowedCrmUrl, InfiniteCrmClient } from '../../integrations/infinitecrm.js';
 import { lookupCompanyName } from '../../integrations/painel-supabase.js';
 import { getAdapter, isProntuarioId, PRONTUARIO_IDS } from '../../integrations/prontuarios/index.js';
 import { defineAutomation, ValidationError, type WebhookRoute } from '../../platform/automation.js';
@@ -22,6 +22,10 @@ const Input = z.object({
   sample: z.number().int().min(1).max(100).optional().meta({ title: 'Amostra (teste)', description: 'Busca e envia só N pacientes (1 a 100). Vazio = clínica inteira.' }),
   /** Teste: não envia nada ao CRM. */
   dry_run: z.boolean().optional().meta({ title: 'Somente leitura', description: 'Não envia nada ao CRM; só busca e valida.' }),
+  /** Reenvia todos, mesmo os que não mudaram desde o último envio. */
+  full: z.boolean().optional().meta({ title: 'Reenviar todos', description: 'Ignora a memória do que já foi enviado e reenvia a clínica inteira (os enviados há mais tempo primeiro).' }),
+  /** Nome da empresa, se o Painel já o enviar no corpo (evita consultar o Supabase). */
+  empresa: z.string().trim().min(1).max(200).optional().meta({ title: 'Nome da empresa (Painel)' }),
 });
 
 const Config = z.object({ prontuario: Prontuario.optional() });
@@ -89,14 +93,20 @@ export default defineAutomation({
       const crmConn = ctx.tryConnection('crm');
       crmToken ??= crmConn?.secrets.token;
       if (typeof crmConn?.config.baseUrl === 'string') crmBaseUrl = crmConn.config.baseUrl;
+      // O token do CRM só pode ir para um host do CRM (uma Conexão mal configurada vazaria o token)
+      assertAllowedCrmUrl(crmBaseUrl, appConfig.crmAllowedHosts);
       if (!crmToken) throw new Error('Sem token do CRM: envie crm_api_token ou ligue uma Conexão no papel "crm" (segredo "token")');
     }
 
-    if (input.conta_id) {
-      const empresa = await lookupCompanyName(input.conta_id, appConfig.supabaseUrl, appConfig.supabaseServiceKey);
-      if (empresa) ctx.log.info('Empresa identificada', { empresa });
-    }
-    ctx.log.info(dryRun ? 'Iniciando (somente leitura: nada será enviado ao CRM)' : 'Iniciando sincronização', { prontuario, amostra: input.sample });
+    const empresa = input.empresa ?? (input.conta_id ? await lookupCompanyName(input.conta_id, appConfig.supabaseUrl, appConfig.supabaseKey) : undefined);
+    if (empresa) ctx.log.info('Empresa identificada', { empresa });
+    ctx.log.info(dryRun ? 'Iniciando (somente leitura: nada será enviado ao CRM)' : 'Iniciando sincronização', { prontuario, amostra: input.sample, completo: input.full ?? false });
+
+    // Memória do que já foi enviado: uma por clínica (prontuário + escopo) e por destino (CRM + token).
+    // Trocar o token ou a URL do CRM começa uma memória nova, então a clínica é reenviada inteira.
+    // A origem é a clínica (escopo/instância); sem nenhum dos dois, o próprio token do prontuário a identifica.
+    const source = ctx.scope ? `scope:${ctx.scope}` : ctx.instanceId ? `inst:${ctx.instanceId}` : `tok:${apiToken}`;
+    const memory = ctx.fingerprints(sha([prontuario, source, crmBaseUrl, crmToken ?? ''].join('|')));
 
     // Logger do pipeline escreve na linha do tempo da execução
     const log: Logger = {
@@ -115,8 +125,13 @@ export default defineAutomation({
       log,
       dryRun,
       sample: input.sample,
-      reveal: true,
+      // A prévia (dry-run) nunca mostra telefone/CPF inteiros: o registro da execução fica guardado por semanas
+      reveal: false,
       delayMs: appConfig.crmDelayMs,
+      maxConsecutiveFailures: appConfig.crmMaxConsecutiveFailures,
+      // Amostra: envia os N pedidos (mesmo sem mudança) mas ainda registra o que foi enviado
+      fingerprints: memory,
+      full: input.full === true || input.sample !== undefined,
       signal: ctx.signal,
       observer: {
         step: (name, fn) => ctx.step(name, fn),
@@ -129,7 +144,9 @@ export default defineAutomation({
       },
     });
 
+    const summary = report as unknown as Record<string, unknown>;
+    if (report.status === 'failed') return { status: 'failed', error: report.stopReason, summary };
     // 'aborted' só acontece quando o motor já está encerrando a execução (cancelar/timeout/desligar)
-    return { status: report.status === 'ok' ? 'ok' : 'partial', summary: report as unknown as Record<string, unknown> };
+    return { status: report.status === 'ok' ? 'ok' : 'partial', summary };
   },
 });

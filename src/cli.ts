@@ -74,6 +74,7 @@ function formatReport(r: SyncReport): string {
   L.push(`Campos do 1º registro: ${r.fieldsSeen.join(', ') || '—'}`);
   L.push(`Registros lidos: ${r.fetched} · válidos únicos: ${r.toSync} · duplicados: ${r.duplicates} · descartados: ${JSON.stringify(r.skipped)}`);
   if (r.fetchFailures.length) L.push(`Partes da busca que falharam: ${r.fetchFailures.join(', ')}`);
+  if (r.stopReason) L.push(`ENVIO INTERROMPIDO: ${r.stopReason}`);
   if (r.preview) {
     L.push(`\nPrévia dos contatos${r.preview.contacts.length ? '' : ' (nenhum)'}:`);
     r.preview.contacts.forEach((c, i) => L.push(`  ${i + 1}. [${c.sourceId}] ${c.name} · ${c.phoneNumber} · ${JSON.stringify(c.metadata)}`));

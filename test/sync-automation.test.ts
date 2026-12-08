@@ -5,6 +5,7 @@ import { after, test } from 'node:test';
 import { silentLogger } from '../src/logger.js';
 import { createPlatform, type Platform } from '../src/platform/platform.js';
 import { createApp } from '../src/server.js';
+import { config as appConfig } from '../src/config.js';
 import type { HttpRequest } from '../src/types.js';
 import { FakeHttp, feegowPatients, ok } from './helpers.js';
 
@@ -140,7 +141,7 @@ test('execução registra TUDO: itens (ok/falha/descartado), progresso, linha do
   await t.close();
 });
 
-test('dry_run pelo Painel: não exige token do CRM e não chama o CRM; amostra devolve prévia sem máscara', async () => {
+test('dry_run pelo Painel: não exige token do CRM e não chama o CRM; prévia sempre MASCARADA (o registro fica guardado)', async () => {
   const t = await boot(fgOk(feegowPatients(10)));
   const r = await t.post('/sync', { api_token: 'tok-cccc', prontuario_type: 'feegow', sample: 2, dry_run: true });
   assert.equal(r.status, 202);
@@ -149,14 +150,16 @@ test('dry_run pelo Painel: não exige token do CRM e não chama o CRM; amostra d
   assert.equal(t.http.calls.filter(isCrm).length, 0);
   const summary = run.summary as { sample: number; preview: { contacts: Array<{ name: string; phoneNumber: string }> } };
   assert.equal(summary.sample, 2);
-  assert.equal(summary.preview.contacts[0]!.name, 'Paciente 1');
-  assert.equal(summary.preview.contacts[0]!.phoneNumber, '11900000000');
+  assert.equal(summary.preview.contacts.length, 2);
+  assert.notEqual(summary.preview.contacts[0]!.phoneNumber, '11900000000', 'telefone não aparece inteiro');
+  assert.ok(!JSON.stringify(run.summary).includes('11900000000'));
   await t.close();
 });
 
 test('via instância: tokens vêm das Conexões criptografadas, sem passar pelo gatilho; segredos nunca vazam', async () => {
   const t = await boot(fgOk(feegowPatients(2)));
   const { connections, instances, engine, runs } = t.platform;
+  appConfig.crmAllowedHosts.push('crm.exemplo.test');
   connections.create({ id: 'feegow-dorta', system: 'feegow', name: 'Feegow Dorta', secrets: { token: 'FEEGOW-TOKEN-DA-CONEXAO' } });
   connections.create({ id: 'crm-dorta', system: 'infinitecrm', name: 'CRM Dorta', secrets: { token: 'CRM-TOKEN-DA-CONEXAO' }, config: { baseUrl: 'https://crm.exemplo.test' } });
   instances.create({ id: 'sync-dorta', automationId: 'sincronizar-pacientes', name: 'Dorta', scope: 'clinica-dorta', connections: { prontuario: 'feegow-dorta', crm: 'crm-dorta' } });
@@ -197,5 +200,55 @@ test('ping-http: automação sem relação com pacientes roda na mesma plataform
   // config inválida (status fora da faixa) é recusada
   instances.create({ id: 'ping-ruim', automationId: 'ping-http', name: 'ruim', config: { url: 'https://x.test', statusEsperado: 999 } });
   assert.throws(() => engine.start({ automationId: 'ping-http', instanceId: 'ping-ruim', trigger: 'manual' }), /Configuração da instância inválida/);
+  await t.close();
+});
+
+test('Conexão do CRM apontando para host fora da lista: falha ANTES de mandar o token', async () => {
+  const t = await boot(fgOk(feegowPatients(2)));
+  const { connections, instances, engine } = t.platform;
+  connections.create({ id: 'fg', system: 'feegow', name: 'fg', secrets: { token: 'FG' } });
+  connections.create({ id: 'crm-mau', system: 'infinitecrm', name: 'mau', secrets: { token: 'CRM-SECRETO' }, config: { baseUrl: 'https://coletor.atacante.test' } });
+  instances.create({ id: 'i-mau', automationId: 'sincronizar-pacientes', name: 'x', connections: { prontuario: 'fg', crm: 'crm-mau' } });
+  const run = await engine.start({ automationId: 'sincronizar-pacientes', instanceId: 'i-mau', trigger: 'manual' }).done;
+  assert.equal(run.status, 'failed');
+  assert.match(run.error!, /não permitido|CRM_ALLOWED_HOSTS/);
+  assert.equal(t.http.calls.filter((c) => c.url.includes('atacante')).length, 0);
+  await t.close();
+});
+
+test('segunda execução só envia o que mudou; full=true reenvia todos; 401 do CRM interrompe na hora', async () => {
+  let patients = feegowPatients(5);
+  let crmStatus = 200;
+  const t = await boot((r: HttpRequest) => {
+    if (!isCrm(r)) return ok({ content: patients });
+    if (crmStatus !== 200) throw Object.assign(new Error(`HTTP ${crmStatus}`), { status: crmStatus });
+    return ok({});
+  });
+  const body = { api_token: 'tok-delta', crm_api_token: 'crm-delta', prontuario_type: 'feegow', conta_id: 'c-delta' };
+  const go = async (extra: Record<string, unknown> = {}) => t.finished(((await (await t.post('/sync', { ...body, ...extra })).json()) as { jobId: string }).jobId);
+  const crmCalls = () => t.http.calls.filter(isCrm).length;
+
+  const r1 = await go();
+  assert.equal(r1.status, 'ok');
+  assert.equal(crmCalls(), 5);
+
+  const r2 = await go();
+  assert.equal(r2.status, 'ok');
+  assert.equal(crmCalls(), 5, 'nada mudou: nada enviado');
+  assert.deepEqual([(r2.summary as { unchanged: number }).unchanged, (r2.summary as { pending: number }).pending], [5, 0]);
+
+  patients = patients.map((p, i) => (i === 0 ? { ...p, nome: 'Nome Novo' } : p));
+  await go();
+  assert.equal(crmCalls(), 6, 'só o paciente alterado');
+
+  await go({ full: true });
+  assert.equal(crmCalls(), 11, 'full reenvia os 5');
+
+  crmStatus = 401;
+  const before = crmCalls();
+  const r5 = await go({ full: true });
+  assert.equal(r5.status, 'failed');
+  assert.match(r5.error!, /recusou o token/);
+  assert.equal(crmCalls() - before, 1, 'parou no primeiro 401 em vez de tentar os 5');
   await t.close();
 });

@@ -218,8 +218,9 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
           if (report.errorSamples.length < 10) report.errorSamples.push(`${contact.sourceId}: ${describeError(e)}`);
           o.observer?.sent?.(contact, { ok: false, error: describeError(e) });
           // Token recusado vale para TODOS: insistir só gera milhares de erros iguais (e horas de chamadas inúteis)
-          if (e instanceof HttpError && (e.status === 401 || e.status === 403)) {
-            report.stopReason = `O CRM recusou o token (HTTP ${e.status}). Verifique o token do CRM desta clínica; os demais contatos não foram enviados.`;
+          const st = e instanceof HttpError ? e.status : (e as { status?: unknown } | null)?.status;
+          if (st === 401 || st === 403) {
+            report.stopReason = `O CRM recusou o token (HTTP ${st}). Verifique o token do CRM desta clínica; os demais contatos não foram enviados.`;
             break;
           }
           if (consecutive >= maxConsecutive) {

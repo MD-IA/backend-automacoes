@@ -555,6 +555,11 @@ export class RunsStore {
     );
   }
 
+  /** Quando a instância terminou bem (ok/parcial) pela última vez. */
+  lastSuccessAt(instanceId: string): number | undefined {
+    return this.db.get<{ t: number | null }>("SELECT MAX(finished_at) AS t FROM runs WHERE instance_id = ? AND status IN ('ok','partial')", instanceId)?.t ?? undefined;
+  }
+
   /** Última execução "de verdade" (ignora as ignoradas) de uma automação ou instância. */
   lastRun(f: { automationId?: string; instanceId?: string }): RunRow | undefined {
     const { sql: w, params } = this.where({ ...f, hideIgnored: true });
@@ -920,6 +925,54 @@ export class EffectsStore {
   /** O efeito falhou de forma conhecida (não chegou a acontecer): libera para tentar de novo. */
   release(owner: string, key: string): void {
     this.db.run('DELETE FROM effects WHERE owner = ? AND key = ?', owner, key);
+  }
+}
+
+// ───────────────────────────── Auditoria (quem fez o quê na interface) ─────────────────────────────
+
+export interface AuditRow {
+  id: number;
+  ts: number;
+  userId: number | null;
+  username: string | null;
+  ip: string | null;
+  action: string;
+  target: string | null;
+  details: unknown;
+}
+
+export class AuditStore {
+  constructor(private readonly db: DB) {}
+
+  add(e: { userId?: number | null; username?: string | null; ip?: string | null; action: string; target?: string | null; details?: unknown; ts?: number }): void {
+    this.db.run(
+      'INSERT INTO audit_log (ts, user_id, username, ip, action, target, details) VALUES (?,?,?,?,?,?,?)',
+      e.ts ?? Date.now(),
+      e.userId ?? null,
+      e.username ?? null,
+      e.ip ?? null,
+      e.action,
+      e.target ?? null,
+      e.details === undefined ? null : JSON.stringify(e.details),
+    );
+  }
+
+  list(f: { limit?: number; beforeId?: number; action?: string; username?: string } = {}): AuditRow[] {
+    const w: string[] = [];
+    const p: Array<string | number> = [];
+    if (f.beforeId) (w.push('id < ?'), p.push(f.beforeId));
+    if (f.action) (w.push('action LIKE ?'), p.push(`${f.action}%`));
+    if (f.username) (w.push('username = ?'), p.push(f.username));
+    const rows = this.db.all<{ id: number; ts: number; user_id: number | null; username: string | null; ip: string | null; action: string; target: string | null; details: string | null }>(
+      `SELECT * FROM audit_log ${w.length ? `WHERE ${w.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`,
+      ...p,
+      Math.min(Math.max(f.limit ?? 100, 1), 500),
+    );
+    return rows.map((r) => ({ id: r.id, ts: r.ts, userId: r.user_id, username: r.username, ip: r.ip, action: r.action, target: r.target, details: parse(r.details, null) }));
+  }
+
+  purge(cutoff: number): number {
+    return this.db.run('DELETE FROM audit_log WHERE ts < ?', cutoff).changes;
   }
 }
 

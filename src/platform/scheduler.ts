@@ -34,11 +34,20 @@ export interface SchedulerDeps {
 export class Scheduler {
   private timer?: NodeJS.Timeout;
   private readonly reported = new Set<string>();
+  /** Quando o último ciclo terminou (o /health/ready acusa um agendador parado). */
+  lastTickAt = Date.now();
 
   constructor(private readonly d: SchedulerDeps) {}
 
   start(): void {
-    this.timer = setInterval(() => this.tick(), this.d.tickMs ?? 15_000);
+    this.timer = setInterval(() => {
+      // Um erro inesperado (ex.: banco travado) não pode matar o processo nem parar o agendador
+      try {
+        this.tick();
+      } catch (e) {
+        this.d.log.error('Falha no ciclo do agendador', { erro: e instanceof Error ? e.message : String(e) });
+      }
+    }, this.d.tickMs ?? 15_000);
     this.timer.unref();
   }
 
@@ -75,6 +84,7 @@ export class Scheduler {
         else this.d.log.error('Falha ao disparar instância agendada', { instancia: inst.id, erro: e instanceof Error ? e.message : String(e) });
       }
     }
+    this.lastTickAt = Date.now();
     return fired;
   }
 
