@@ -125,7 +125,9 @@ O hub busca sozinho a configuração de cada conta (prontuário, tokens, automa�
    move para o Vault os tokens que ainda estavam em texto puro; o segundo cria `hub_conta_config`, que só a service_role chama.
    Depois que as edge functions estiverem prontas, `painel/supabase/manual/sincronizacao-no-hub.sql` aponta a sincronização para o hub.
 2. **Edge functions** (`execute-webhook` e a do agendamento): elas passam a mandar só os ids, com o segredo no header.
-   Em *Edge Functions → Secrets*, crie `HUB_WEBHOOK_SECRET` com o segredo do passo 3. As chamadas ficam assim:
+   Em *Edge Functions → Secrets*, crie `HUB_URL` (ex.: `https://sync.seudominio.com.br`) e `HUB_WEBHOOK_SECRET` (o segredo do passo 3).
+   O novo `execute-webhook` está em `painel/supabase/functions/execute-webhook/index.ts` (para URLs do n8n continua igual);
+   no `check-scheduled-automations` só entra `origem: 'agendamento'` (veja `MUDANCA.md` ao lado). As chamadas ficam assim:
 
    ```
    POST https://sync.seudominio.com.br/webhook/<caminho>
