@@ -52,6 +52,12 @@ export interface HttpRequest {
   body?: unknown;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** 'manual' = não segue redirecionamentos (devolve o 3xx). Padrão: segue. */
+  redirect?: 'follow' | 'manual';
+  /** Recusa hosts que resolvem para rede interna/privada (use para URLs vindas de usuário: proteção contra SSRF). */
+  blockPrivateNetwork?: boolean;
+  /** Recebe o status de cada tentativa (ex.: para desacelerar ao ver 429). */
+  onStatus?: (status: number | undefined) => void;
 }
 
 export interface HttpResponse {
@@ -85,8 +91,12 @@ export interface SyncReport {
   fetched: number;
   skipped: Partial<Record<SkipReason, number>>;
   duplicates: number;
-  /** Contatos únicos e válidos que seriam/foram enviados ao CRM. */
+  /** Contatos únicos e válidos encontrados no prontuário. */
   toSync: number;
+  /** Já estavam no CRM exatamente iguais (enviados recentemente): não foram reenviados. */
+  unchanged: number;
+  /** Quantos precisaram ser enviados nesta execução (novos, alterados ou para revalidar). */
+  pending: number;
   synced: number;
   failed: number;
   /** Partes da busca que falharam (ex.: janelas do Amplimed) — o resultado é parcial. */
@@ -103,7 +113,9 @@ export interface SyncReport {
   warnings: string[];
   /** Só no modo amostra: contatos (mascarados) e o payload exato que vai ao CRM. */
   preview?: { contacts: PreviewContact[]; crmPayload: unknown };
-  /** 'partial' = terminou, mas faltou buscar alguma parte ou houve falhas no CRM. */
-  status: 'ok' | 'partial' | 'aborted';
+  /** Por que o envio parou antes do fim (token recusado, muitas falhas seguidas…). */
+  stopReason?: string;
+  /** 'partial' = terminou, mas faltou buscar alguma parte ou houve falhas no CRM. 'failed' = o envio foi interrompido (stopReason). */
+  status: 'ok' | 'partial' | 'aborted' | 'failed';
   durationMs: number;
 }

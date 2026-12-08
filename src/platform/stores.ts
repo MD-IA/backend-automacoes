@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { open, seal } from './crypto.js';
+import { Keyring, open, seal } from './crypto.js';
 import { DB, ftsQuery } from './db.js';
 
 export type RunStatus = 'queued' | 'running' | 'ok' | 'partial' | 'ignored' | 'failed' | 'cancelled' | 'interrupted';
@@ -43,47 +43,99 @@ interface ConnectionRow {
   name: string;
   secrets_enc: Uint8Array;
   config: string;
+  key_id: string | null;
   created_at: number;
   updated_at: number;
 }
 
 export class ConnectionsStore {
+  private readonly keys: Keyring | null;
+
   constructor(
     private readonly db: DB,
-    private readonly key: Buffer | null,
-  ) {}
-
-  get hasKey(): boolean {
-    return this.key !== null;
+    keys: Keyring | Buffer | null,
+  ) {
+    this.keys = keys === null ? null : keys instanceof Keyring ? keys : new Keyring(keys);
   }
 
-  private requireKey(): Buffer {
-    if (!this.key) throw new Error('APP_SECRET_KEY não configurada: ela é necessária para guardar e ler Conexões (credenciais).');
-    return this.key;
+  get hasKey(): boolean {
+    return this.keys !== null;
+  }
+
+  private requireKeys(): Keyring {
+    if (!this.keys) throw new Error('APP_SECRET_KEY não configurada: ela é necessária para guardar e ler Conexões (credenciais).');
+    return this.keys;
+  }
+
+  /** Cifra com a chave ATUAL, amarrando o texto cifrado ao id da conexão (AAD). */
+  private sealFor(id: string, secrets: Record<string, string>): { blob: Buffer; keyId: string } {
+    const k = this.requireKeys().current;
+    return { blob: seal(k.key, JSON.stringify(secrets), `connection:${id}`), keyId: k.id };
+  }
+
+  private openRow(r: ConnectionRow): string {
+    const keys = this.requireKeys();
+    if (r.key_id) {
+      const key = keys.get(r.key_id);
+      if (!key) throw new Error(`A conexão "${r.id}" foi cifrada com uma chave que não está configurada (id ${r.key_id}). Defina a chave antiga em APP_SECRET_KEY_PREVIOUS.`);
+      return open(key, r.secrets_enc, `connection:${r.id}`);
+    }
+    // formato antigo (sem id de chave e sem AAD): tenta as chaves conhecidas
+    for (const key of keys.all()) {
+      try {
+        return open(key, r.secrets_enc);
+      } catch {
+        /* tenta a próxima */
+      }
+    }
+    throw new Error(`Não foi possível abrir a conexão "${r.id}" com as chaves configuradas`);
   }
 
   private toFull(r: ConnectionRow): ConnectionFull {
-    const secrets = parse<Record<string, string>>(open(this.requireKey(), r.secrets_enc), {});
+    const secrets = parse<Record<string, string>>(this.openRow(r), {});
     return { id: r.id, system: r.system, name: r.name, config: parse(r.config, {}), secretKeys: Object.keys(secrets), secrets, createdAt: r.created_at, updatedAt: r.updated_at };
   }
 
   create(i: { id: string; system: string; name: string; secrets: Record<string, string>; config?: Record<string, unknown>; now?: number }): ConnectionPublic {
     assertId(i.id, 'id da conexão');
     const now = i.now ?? Date.now();
+    const { blob, keyId } = this.sealFor(i.id, i.secrets);
     this.db.run(
-      'INSERT INTO connections (id, system, name, secrets_enc, config, created_at, updated_at) VALUES (?,?,?,?,?,?,?)',
-      i.id, i.system, i.name, seal(this.requireKey(), JSON.stringify(i.secrets)), JSON.stringify(i.config ?? {}), now, now,
+      'INSERT INTO connections (id, system, name, secrets_enc, key_id, config, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)',
+      i.id, i.system, i.name, blob, keyId, JSON.stringify(i.config ?? {}), now, now,
     );
     return this.getPublic(i.id)!;
+  }
+
+  /** Recifra todas as conexões com a chave ATUAL (depois de trocar a APP_SECRET_KEY). Devolve quantas mudaram. */
+  rotate(): number {
+    const current = this.requireKeys().current.id;
+    return this.db.tx(() => {
+      let n = 0;
+      for (const r of this.db.all<ConnectionRow>('SELECT * FROM connections')) {
+        if (r.key_id === current) continue;
+        const { blob, keyId } = this.sealFor(r.id, parse<Record<string, string>>(this.openRow(r), {}));
+        this.db.run('UPDATE connections SET secrets_enc = ?, key_id = ? WHERE id = ?', blob, keyId, r.id);
+        n++;
+      }
+      return n;
+    });
+  }
+
+  /** Quantas conexões ainda não estão cifradas com a chave atual. */
+  pendingRotation(): number {
+    if (!this.keys) return 0;
+    return this.db.get<{ n: number }>('SELECT COUNT(*) n FROM connections WHERE key_id IS NULL OR key_id <> ?', this.keys.current.id)?.n ?? 0;
   }
 
   /** Atualiza nome/config e MESCLA os segredos informados com os existentes. */
   update(id: string, patch: { name?: string; secrets?: Record<string, string>; config?: Record<string, unknown>; now?: number }): ConnectionPublic {
     const cur = this.get(id);
     if (!cur) throw new Error(`Conexão "${id}" não existe`);
+    const { blob, keyId } = this.sealFor(id, { ...cur.secrets, ...(patch.secrets ?? {}) });
     this.db.run(
-      'UPDATE connections SET name = ?, secrets_enc = ?, config = ?, updated_at = ? WHERE id = ?',
-      patch.name ?? cur.name, seal(this.requireKey(), JSON.stringify({ ...cur.secrets, ...(patch.secrets ?? {}) })), JSON.stringify(patch.config ?? cur.config), patch.now ?? Date.now(), id,
+      'UPDATE connections SET name = ?, secrets_enc = ?, key_id = ?, config = ?, updated_at = ? WHERE id = ?',
+      patch.name ?? cur.name, blob, keyId, JSON.stringify(patch.config ?? cur.config), patch.now ?? Date.now(), id,
     );
     return this.getPublic(id)!;
   }
@@ -376,12 +428,66 @@ export interface SearchFilter {
 export class RunsStore {
   constructor(private readonly db: DB) {}
 
-  create(r: { id: string; automationId: string; automationVersion?: string; instanceId?: string; scope?: string; trigger: TriggerType; input?: unknown; parentRunId?: string; status?: RunStatus; now?: number }): void {
+  create(r: { id: string; automationId: string; automationVersion?: string; instanceId?: string; scope?: string; trigger: TriggerType; input?: unknown; parentRunId?: string; status?: RunStatus; concurrencyKey?: string; owner?: string; now?: number }): void {
+    const now = r.now ?? Date.now();
     this.db.run(
-      `INSERT INTO runs (id, automation_id, automation_version, instance_id, scope, trigger_type, status, input, parent_run_id, created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?)`,
-      r.id, r.automationId, r.automationVersion, r.instanceId, r.scope, r.trigger, r.status ?? 'queued', r.input === undefined ? null : JSON.stringify(r.input), r.parentRunId, r.now ?? Date.now(),
+      `INSERT INTO runs (id, automation_id, automation_version, instance_id, scope, trigger_type, status, input, parent_run_id, concurrency_key, owner, heartbeat_at, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      r.id, r.automationId, r.automationVersion, r.instanceId, r.scope, r.trigger, r.status ?? 'queued', r.input === undefined ? null : JSON.stringify(r.input), r.parentRunId,
+      r.concurrencyKey, r.owner, r.owner ? now : null, now,
     );
+  }
+
+  /** Execuções ativas (em qualquer processo) com esta chave de concorrência. */
+  activeByKey(key: string): Array<{ id: string; owner: string | null; heartbeatAt: number | null }> {
+    return this.db
+      .all<{ id: string; owner: string | null; heartbeat_at: number | null }>("SELECT id, owner, heartbeat_at FROM runs WHERE concurrency_key = ? AND status IN ('queued','running')", key)
+      .map((r) => ({ id: r.id, owner: r.owner, heartbeatAt: r.heartbeat_at }));
+  }
+
+  /**
+   * Cria a execução SE nenhum OUTRO processo vivo tiver uma execução ativa com a mesma chave (tudo numa transação:
+   * dois processos não passam juntos). Execuções de donos mortos são interrompidas no caminho.
+   */
+  createExclusive(r: Parameters<RunsStore['create']>[0], isAlive: (owner: string | null, heartbeatAt: number | null) => boolean): { conflictWith?: string } {
+    return this.db.tx(() => {
+      if (r.concurrencyKey) {
+        for (const a of this.activeByKey(r.concurrencyKey)) {
+          if (a.owner && a.owner === r.owner) continue; // mesmo processo: a trava em memória decide (fila ou recusa)
+          if (isAlive(a.owner, a.heartbeatAt)) return { conflictWith: a.id };
+          this.interrupt(a.id, 'o processo que a executava parou de responder');
+        }
+      }
+      this.create(r);
+      return {};
+    });
+  }
+
+  /** "Estou vivo": renova o batimento de todas as execuções ativas deste processo. */
+  heartbeat(owner: string, now = Date.now()): void {
+    this.db.run("UPDATE runs SET heartbeat_at = ? WHERE owner = ? AND status IN ('queued','running')", now, owner);
+  }
+
+  /** Execuções deste processo que alguém (outro processo, a interface) pediu para cancelar. */
+  cancelRequested(owner: string): string[] {
+    return this.db.all<{ id: string }>("SELECT id FROM runs WHERE owner = ? AND cancel_requested = 1 AND status IN ('queued','running')", owner).map((r) => r.id);
+  }
+
+  requestCancel(id: string): boolean {
+    return this.db.run("UPDATE runs SET cancel_requested = 1 WHERE id = ? AND status IN ('queued','running')", id).changes > 0;
+  }
+
+  /** Execuções ativas e seus donos (para recuperar as que ficaram órfãs). */
+  active(): Array<{ id: string; owner: string | null; heartbeatAt: number | null }> {
+    return this.db
+      .all<{ id: string; owner: string | null; heartbeat_at: number | null }>("SELECT id, owner, heartbeat_at FROM runs WHERE status IN ('queued','running')")
+      .map((r) => ({ id: r.id, owner: r.owner, heartbeatAt: r.heartbeat_at }));
+  }
+
+  interrupt(id: string, reason: string, now = Date.now()): boolean {
+    const changed = this.db.run("UPDATE runs SET status = 'interrupted', error = ?, finished_at = ? WHERE id = ? AND status IN ('queued','running')", reason, now, id).changes > 0;
+    if (changed) this.addEvent({ runId: id, level: 'warn', kind: 'system', message: `Execução interrompida: ${reason}`, ts: now });
+    return changed;
   }
 
   setRunning(id: string, now = Date.now()): void {
@@ -495,6 +601,33 @@ export class RunsStore {
     return this.db.all<ItemDbRow>(`SELECT i.* FROM run_items i WHERE ${where.join(' AND ')} ORDER BY i.id LIMIT ?`, ...p, Math.min(o.limit ?? 1000, 20000)).map(toItem);
   }
 
+  /** Todos os itens de uma execução, sem limite e sem carregar tudo na memória (exportação CSV). */
+  iterateItems(runId: string, status?: ItemStatus): Generator<ItemRow> {
+    const gen = status
+      ? this.db.iterate<ItemDbRow>('SELECT * FROM run_items WHERE run_id = ? AND status = ? ORDER BY id', runId, status)
+      : this.db.iterate<ItemDbRow>('SELECT * FROM run_items WHERE run_id = ? ORDER BY id', runId);
+    return (function* () {
+      for (const r of gen) yield toItem(r);
+    })();
+  }
+
+  /** Erros dos itens que falharam, já agrupados pelo banco (texto exato), com quando apareceram e até 5 exemplos. */
+  failedItemGroups(runId: string): Array<{ error: string; n: number; firstAt: number; lastAt: number; samples: Array<{ key: string; label: string | null }> }> {
+    const groups = this.db.all<{ error: string; n: number; first_at: number; last_at: number }>(
+      "SELECT COALESCE(error, '(sem mensagem)') AS error, COUNT(*) AS n, MIN(ts) AS first_at, MAX(ts) AS last_at FROM run_items WHERE run_id = ? AND status = 'failed' GROUP BY 1 ORDER BY n DESC LIMIT 200",
+      runId,
+    );
+    return groups.map((g) => ({
+      error: g.error,
+      n: g.n,
+      firstAt: g.first_at,
+      lastAt: g.last_at,
+      samples: this.db
+        .all<{ item_key: string; label: string | null }>("SELECT item_key, label FROM run_items WHERE run_id = ? AND status = 'failed' AND COALESCE(error, '(sem mensagem)') = ? ORDER BY id LIMIT 5", runId, g.error)
+        .map((x) => ({ key: x.item_key, label: x.label })),
+    }));
+  }
+
   /** Erros do tipo "falhou" de uma execução, agrupados (o texto do erro é a chave). */
   failedItemErrors(runId: string): Array<{ error: string; n: number }> {
     return this.db.all("SELECT COALESCE(error, '(sem mensagem)') AS error, COUNT(*) AS n FROM run_items WHERE run_id = ? AND status = 'failed' GROUP BY error ORDER BY n DESC LIMIT 500", runId);
@@ -504,59 +637,84 @@ export class RunsStore {
   searchEvents(text: string, f: SearchFilter = {}): Array<EventRow & { automationId: string }> {
     const q = ftsQuery(text);
     if (!q) return [];
-    const where = ['events_fts MATCH ?'];
-    const p: unknown[] = [q];
+    const limit = Math.min(f.limit ?? 100, 500);
+    const filtered = !!(f.automationId || f.level);
+    const where: string[] = [];
+    const p: unknown[] = [];
     if (f.automationId) (where.push('r.automation_id = ?'), p.push(f.automationId));
     if (f.level) (where.push('e.level = ?'), p.push(f.level));
-    if (f.since !== undefined) (where.push('e.ts >= ?'), p.push(f.since));
+    // O FTS percorre do mais novo para o mais velho e PARA ao juntar o suficiente (antes: ordenava todas as ocorrências)
     const rows = this.db.all<EventDbRow & { automation_id: string }>(
-      `SELECT e.*, r.automation_id FROM events_fts JOIN run_events e ON e.id = events_fts.rowid JOIN runs r ON r.id = e.run_id
-       WHERE ${where.join(' AND ')} ORDER BY e.id DESC LIMIT ?`,
-      ...p, Math.min(f.limit ?? 100, 500),
+      `SELECT e.*, r.automation_id
+         FROM (SELECT rowid AS rid FROM events_fts WHERE events_fts MATCH ? AND rowid >= ? ORDER BY rowid DESC LIMIT ?) f
+         JOIN run_events e ON e.id = f.rid JOIN runs r ON r.id = e.run_id
+        ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY e.id DESC LIMIT ?`,
+      q, this.minId('run_events', f.since), filtered ? limit * 50 : limit, ...p, limit,
     );
     return rows.map((r) => ({ ...toEvent(r), automationId: r.automation_id }));
+  }
+
+  /** Menor id com ts >= since (via índice de ts): vira limite inferior de rowid dentro do FTS. */
+  private minId(table: 'run_events' | 'run_items', since: number | undefined): number {
+    if (since === undefined) return 0;
+    return this.db.get<{ id: number | null }>(`SELECT MIN(id) AS id FROM ${table} WHERE ts >= ?`, since)?.id ?? Number.MAX_SAFE_INTEGER;
   }
 
   /** Busca de texto nos itens (ex.: nome, telefone ou CPF do paciente). */
   searchItems(text: string, f: SearchFilter = {}): Array<ItemRow & { automationId: string }> {
     const q = ftsQuery(text);
     if (!q) return [];
-    const where = ['items_fts MATCH ?'];
-    const p: unknown[] = [q];
-    if (f.automationId) (where.push('r.automation_id = ?'), p.push(f.automationId));
-    if (f.since !== undefined) (where.push('i.ts >= ?'), p.push(f.since));
+    const limit = Math.min(f.limit ?? 100, 500);
     const rows = this.db.all<ItemDbRow & { automation_id: string }>(
-      `SELECT i.*, r.automation_id FROM items_fts JOIN run_items i ON i.id = items_fts.rowid JOIN runs r ON r.id = i.run_id
-       WHERE ${where.join(' AND ')} ORDER BY i.id DESC LIMIT ?`,
-      ...p, Math.min(f.limit ?? 100, 500),
+      `SELECT i.*, r.automation_id
+         FROM (SELECT rowid AS rid FROM items_fts WHERE items_fts MATCH ? AND rowid >= ? ORDER BY rowid DESC LIMIT ?) f
+         JOIN run_items i ON i.id = f.rid JOIN runs r ON r.id = i.run_id
+        ${f.automationId ? 'WHERE r.automation_id = ?' : ''} ORDER BY i.id DESC LIMIT ?`,
+      q, this.minId('run_items', f.since), f.automationId ? limit * 50 : limit, ...(f.automationId ? [f.automationId] : []), limit,
     );
     return rows.map((r) => ({ ...toItem(r), automationId: r.automation_id }));
   }
 
   /** No boot: o que ficou "em andamento" de um processo anterior foi interrompido. */
-  markInterrupted(now = Date.now()): number {
-    const ids = this.db.all<{ id: string }>("SELECT id FROM runs WHERE status IN ('queued','running')");
-    for (const { id } of ids) {
-      this.addEvent({ runId: id, level: 'warn', kind: 'system', message: 'Execução interrompida: o servidor foi reiniciado enquanto ela estava em andamento', ts: now });
-      this.db.run("UPDATE runs SET status = 'interrupted', error = 'Servidor reiniciado durante a execução', finished_at = ? WHERE id = ?", now, id);
+  /**
+   * No boot (e periodicamente): o que ficou "em andamento" sem dono vivo foi interrompido.
+   * `isAlive(owner, heartbeatAt)` diz se o processo dono ainda está rodando (ex.: um `ctl run` em paralelo); sem ela, interrompe tudo.
+   */
+  markInterrupted(now = Date.now(), isAlive?: (owner: string | null, heartbeatAt: number | null) => boolean, reason = 'o servidor foi reiniciado enquanto ela estava em andamento'): number {
+    let n = 0;
+    for (const r of this.active()) {
+      if (isAlive?.(r.owner, r.heartbeatAt)) continue;
+      if (this.interrupt(r.id, reason, now)) n++;
     }
-    return ids.length;
+    return n;
+  }
+
+  private static readonly PURGE_SQL = {
+    events: 'DELETE FROM run_events WHERE id IN (SELECT id FROM run_events WHERE ts < ? LIMIT 2000)',
+    items: 'DELETE FROM run_items WHERE id IN (SELECT id FROM run_items WHERE ts < ? LIMIT 2000)',
+    runs: "DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE created_at < ? AND status NOT IN ('queued','running') LIMIT 2000)",
+  } as const;
+
+  /** Apaga em lotes de 2000. Cada lote é curto; entre eles, `between` pode devolver a vez ao event loop. */
+  *purgeBatches(cutoff: number): Generator<void, { runs: number; events: number; items: number }> {
+    const out = { runs: 0, events: 0, items: 0 };
+    for (const k of ['events', 'items', 'runs'] as const) {
+      for (;;) {
+        const { changes } = this.db.run(RunsStore.PURGE_SQL[k], cutoff);
+        out[k] += changes;
+        if (changes < 2000) break;
+        yield;
+      }
+    }
+    return out;
   }
 
   purge(cutoff: number): { runs: number; events: number; items: number } {
-    const batched = (sql: string): number => {
-      let total = 0;
-      for (;;) {
-        const { changes } = this.db.run(sql, cutoff);
-        total += changes;
-        if (changes < 5000) return total;
-      }
-    };
-    return {
-      events: batched('DELETE FROM run_events WHERE id IN (SELECT id FROM run_events WHERE ts < ? LIMIT 5000)'),
-      items: batched('DELETE FROM run_items WHERE id IN (SELECT id FROM run_items WHERE ts < ? LIMIT 5000)'),
-      runs: batched("DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE created_at < ? AND status NOT IN ('queued','running') LIMIT 5000)"),
-    };
+    const g = this.purgeBatches(cutoff);
+    for (;;) {
+      const r = g.next();
+      if (r.done) return r.value;
+    }
   }
 }
 
@@ -626,6 +784,8 @@ export class InboxStore {
 
   /** Pega itens prontos para processar e já marca como "processing" (atomicamente). */
   claim(limit: number, now = Date.now()): InboxRow[] {
+    // leitura barata antes: não pega a trava de escrita (BEGIN IMMEDIATE) quando a fila está vazia
+    if (!this.db.get("SELECT 1 FROM inbox WHERE status = 'pending' AND next_attempt_at <= ? LIMIT 1", now)) return [];
     return this.db.tx(() => {
       const rows = this.db.all<InboxDbRow>("SELECT * FROM inbox WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY id LIMIT ?", now, limit);
       for (const r of rows) this.db.run("UPDATE inbox SET status = 'processing', attempts = attempts + 1 WHERE id = ?", r.id);
@@ -709,16 +869,85 @@ export class StateStore {
   }
 }
 
+// ───────────────────────────── Sincronização incremental ─────────────────────────────
+
+/**
+ * "Impressões digitais" do que já foi enviado a um destino (ex.: hash do contato enviado ao CRM de uma clínica).
+ * Permite enviar só o que mudou. NÃO expira com os logs (só o que ficou sem uso por muito tempo).
+ */
+export class FingerprintStore {
+  constructor(private readonly db: DB) {}
+
+  load(owner: string): Map<string, { hash: string; at: number }> {
+    const out = new Map<string, { hash: string; at: number }>();
+    for (const r of this.db.iterate<{ key: string; hash: string; updated_at: number }>('SELECT key, hash, updated_at FROM fingerprints WHERE owner = ?', owner)) out.set(r.key, { hash: r.hash, at: r.updated_at });
+    return out;
+  }
+
+  set(owner: string, key: string, hash: string, now = Date.now()): void {
+    this.db.run('INSERT INTO fingerprints (owner, key, hash, updated_at) VALUES (?,?,?,?) ON CONFLICT(owner, key) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at', owner, key, hash, now);
+  }
+
+  clear(owner: string): number {
+    return this.db.run('DELETE FROM fingerprints WHERE owner = ?', owner).changes;
+  }
+
+  purge(cutoff: number): number {
+    return this.db.run('DELETE FROM fingerprints WHERE updated_at < ?', cutoff).changes;
+  }
+}
+
+// ───────────────────────────── Efeitos "no máximo uma vez" ─────────────────────────────
+
+export type EffectStatus = 'pending' | 'done';
+export class EffectsStore {
+  constructor(private readonly db: DB) {}
+
+  get(owner: string, key: string): { status: EffectStatus; runId: string | null; result: unknown; updatedAt: number } | undefined {
+    const r = this.db.get<{ status: EffectStatus; run_id: string | null; result: string | null; updated_at: number }>('SELECT status, run_id, result, updated_at FROM effects WHERE owner = ? AND key = ?', owner, key);
+    return r ? { status: r.status, runId: r.run_id, result: parse(r.result, undefined), updatedAt: r.updated_at } : undefined;
+  }
+
+  /** Marca "vou executar" ANTES do efeito. Devolve false se outra execução já marcou (corrida). */
+  begin(owner: string, key: string, runId: string, now = Date.now()): boolean {
+    return this.db.run("INSERT OR IGNORE INTO effects (owner, key, status, run_id, created_at, updated_at) VALUES (?,?,'pending',?,?,?)", owner, key, runId, now, now).changes > 0;
+  }
+
+  done(owner: string, key: string, result: unknown, now = Date.now()): void {
+    this.db.run("UPDATE effects SET status = 'done', result = ?, updated_at = ? WHERE owner = ? AND key = ?", result === undefined ? null : JSON.stringify(result), now, owner, key);
+  }
+
+  /** O efeito falhou de forma conhecida (não chegou a acontecer): libera para tentar de novo. */
+  release(owner: string, key: string): void {
+    this.db.run('DELETE FROM effects WHERE owner = ? AND key = ?', owner, key);
+  }
+}
+
 // ───────────────────────────── Retenção ─────────────────────────────
 
 export function purgeOlderThan(db: DB, runs: RunsStore, inbox: InboxStore, days: number, now = Date.now()) {
   const cutoff = now - days * 86_400_000;
   const r = runs.purge(cutoff);
   const inboxRows = inbox.purge(cutoff);
+  checkpoint(db);
+  return { ...r, inbox: inboxRows, cutoff };
+}
+
+/** Igual a purgeOlderThan, mas devolve a vez ao event loop entre os lotes: webhooks e a interface não travam. */
+export async function purgeOlderThanAsync(db: DB, runs: RunsStore, inbox: InboxStore, days: number, now = Date.now()) {
+  const cutoff = now - days * 86_400_000;
+  const g = runs.purgeBatches(cutoff);
+  let r: IteratorResult<void, { runs: number; events: number; items: number }>;
+  while (!(r = g.next()).done) await new Promise((x) => setImmediate(x));
+  const inboxRows = inbox.purge(cutoff);
+  checkpoint(db);
+  return { ...r.value, inbox: inboxRows, cutoff };
+}
+
+function checkpoint(db: DB): void {
   try {
     db.exec('PRAGMA wal_checkpoint(PASSIVE); PRAGMA incremental_vacuum(2000);'); // devolve espaço ao disco
   } catch {
     /* manutenção é best-effort */
   }
-  return { ...r, inbox: inboxRows, cutoff };
 }

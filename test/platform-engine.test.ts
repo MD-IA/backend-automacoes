@@ -179,13 +179,29 @@ test('limite global de execuções simultâneas', async () => {
   assert.equal(peak, 2);
 });
 
-test('timeout: marca failed mesmo se a automação ignora o sinal', async () => {
-  const stuck = defineAutomation({ id: 'trava', name: 'T', version: '1', timeoutMs: 40, async run() { await new Promise(() => undefined); } });
-  const { engine } = setup([stuck]);
-  const f = await engine.start({ automationId: 'trava', trigger: 'manual' }).done;
+test('timeout: marca failed mesmo se a automação ignora o sinal; trava e vaga ficam presas até o código parar de verdade', async () => {
+  const gate = deferred();
+  let effects = 0;
+  const stuck = defineAutomation({
+    id: 'trava', name: 'T', version: '1', timeoutMs: 40,
+    concurrency: { key: () => 'clinica', onConflict: 'reject' },
+    async run() { await gate.promise; effects++; },
+  });
+  const { engine } = setup([stuck], { maxConcurrent: 1 });
+  const first = engine.start({ automationId: 'trava', trigger: 'manual' });
+  const f = await first.done;
   assert.equal(f.status, 'failed');
   assert.match(f.error!, /Tempo limite/);
+  // o código ainda roda: ninguém com a mesma chave pode começar (antes: rodavam dois ao mesmo tempo)
+  assert.equal(engine.activeRuns(), 1);
+  assert.throws(() => engine.start({ automationId: 'trava', trigger: 'manual' }), (e: unknown) => e instanceof ConflictError && e.runId === first.run.id);
+  gate.resolve();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(effects, 1);
   assert.equal(engine.activeRuns(), 0);
+  gate.resolve();
+  const again = engine.start({ automationId: 'trava', trigger: 'manual' });
+  assert.equal((await again.done).status, 'ok');
 });
 
 test('cancelar: em andamento vira "cancelled"; na fila também', async () => {

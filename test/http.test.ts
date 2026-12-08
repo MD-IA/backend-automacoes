@@ -13,7 +13,7 @@ function client(responses: Array<Response | Error>, maxRetries = 3) {
     if (r instanceof Error) throw r;
     return r;
   }) as unknown as typeof fetch;
-  const c = new RetryingHttpClient({ maxRetries, baseMs: 100, maxMs: 1000 }, { fetch: fetchFn, sleep: async (ms) => void waits.push(ms) });
+  const c = new RetryingHttpClient({ maxRetries, baseMs: 100, maxMs: 1000 }, { fetch: fetchFn, sleep: async (ms) => void waits.push(ms), random: () => 1 });
   return { c, waits, calls };
 }
 
@@ -51,4 +51,39 @@ test('5xx esgotando tentativas lança HttpError', async () => {
 test('corpo vazio (204) vira json null', async () => {
   const { c } = client([new Response(null, { status: 204 })]);
   assert.equal((await c.request({ url: 'https://x.test' })).json, null);
+});
+
+test('backoff com full jitter: espera aleatória entre 0 e o teto da tentativa', async () => {
+  const waits: number[] = [];
+  const responses = [res(500), res(500), res(200)];
+  const c = new RetryingHttpClient({ maxRetries: 3, baseMs: 100, maxMs: 1000 }, { fetch: (async () => responses.shift()!) as unknown as typeof fetch, sleep: async (ms) => void waits.push(ms), random: () => 0.5 });
+  await c.request({ url: 'https://x.test' });
+  assert.deepEqual(waits, [50, 100]);
+});
+
+test('resposta maior que o limite é recusada sem tentar de novo', async () => {
+  let calls = 0;
+  const big = 'x'.repeat(2000);
+  const c = new RetryingHttpClient({ maxRetries: 3, baseMs: 1, maxMs: 1, maxResponseBytes: 1000 }, { fetch: (async () => (calls++, new Response(big, { status: 200 }))) as unknown as typeof fetch, sleep: async () => undefined });
+  await assert.rejects(c.request({ url: 'https://x.test' }), /maior que o limite/);
+  assert.equal(calls, 1);
+});
+
+test('blockPrivateNetwork recusa loopback, rede privada e metadados de nuvem antes de conectar', async () => {
+  let calls = 0;
+  const c = new RetryingHttpClient({ maxRetries: 0, baseMs: 1, maxMs: 1 }, { fetch: (async () => (calls++, res(200))) as unknown as typeof fetch });
+  for (const url of ['http://127.0.0.1:3000/api', 'http://169.254.169.254/latest/meta-data', 'http://10.0.0.5/', 'http://[::1]/', 'http://[::ffff:192.168.0.1]/', 'file:///etc/passwd']) {
+    await assert.rejects(c.request({ url, blockPrivateNetwork: true }), /bloqueado|http\(s\)/, url);
+  }
+  assert.equal(calls, 0);
+  const pub = new RetryingHttpClient({ maxRetries: 0, baseMs: 1, maxMs: 1 }, { fetch: (async () => (calls++, res(200))) as unknown as typeof fetch, assertPublic: async () => undefined });
+  await pub.request({ url: 'https://exemplo.com', blockPrivateNetwork: true });
+  assert.equal(calls, 1);
+});
+
+test('onStatus recebe o status de cada tentativa (para desacelerar em 429)', async () => {
+  const seen: Array<number | undefined> = [];
+  const { c } = client([res(429), res(200)]);
+  await c.request({ url: 'https://x.test', onStatus: (s) => seen.push(s) });
+  assert.deepEqual(seen, [429, 200]);
 });

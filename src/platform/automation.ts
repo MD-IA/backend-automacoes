@@ -16,10 +16,24 @@ export interface ConnectionRequirement {
 }
 
 export interface RunResult {
-  /** Padrão 'ok'. Use 'ignored' quando não havia nada a fazer (ex.: mensagem de quem não é paciente). */
-  status?: 'ok' | 'partial' | 'ignored';
+  /**
+   * Padrão 'ok'. Use 'ignored' quando não havia nada a fazer (ex.: mensagem de quem não é paciente).
+   * 'failed' encerra como falha SEM perder o resumo (diferente de lançar um erro); informe `error`.
+   */
+  status?: 'ok' | 'partial' | 'ignored' | 'failed';
   /** Vira os cartões de resumo da execução. */
   summary?: Record<string, unknown>;
+  /** Mensagem de erro quando status = 'failed'. */
+  error?: string;
+}
+
+/** Resultado de ctx.once. */
+export interface OnceResult<T> {
+  /** true = o efeito rodou AGORA; false = já tinha rodado antes (ou o resultado anterior é incerto) e foi pulado. */
+  ran: boolean;
+  result?: T;
+  /** Uma execução anterior começou este efeito e parou no meio (queda): não dá para saber se ele aconteceu. */
+  uncertain?: boolean;
 }
 
 export interface ConcurrencyInfo<I, C> {
@@ -106,6 +120,22 @@ export interface RunContext<I = any, C = any> {
   sleep(ms: number): Promise<void>;
   /** Registra um segredo obtido em tempo de execução para ser censurado dos logs. */
   redact(secret: string): void;
+  /**
+   * Executa um EFEITO COLATERAL no máximo uma vez por chave (ex.: `whatsapp:<agendamento>:confirmacao`), mesmo com
+   * retry da fila, reinício do servidor ou execuções repetidas. Gravado no banco antes do efeito.
+   * Se uma execução anterior caiu no meio do efeito, o resultado é incerto: por padrão PULA (não repete);
+   * use { onUncertain: 'retry' } quando repetir for inofensivo.
+   */
+  once<T>(key: string, fn: () => Promise<T> | T, opts?: { onUncertain?: 'skip' | 'retry' }): Promise<OnceResult<T>>;
+  /**
+   * Memória do que já foi enviado a um destino (hash por chave), para enviar só o que mudou.
+   * `namespace` identifica o destino (ex.: hash de prontuário + clínica + conta do CRM).
+   */
+  fingerprints(namespace: string): {
+    load(): Map<string, { hash: string; at: number }>;
+    set(key: string, hash: string): void;
+    clear(): number;
+  };
 }
 
 export class ValidationError extends Error {

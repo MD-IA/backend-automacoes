@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { buildContactPayload, type InfiniteCrmClient } from '../../integrations/infinitecrm.js';
 import { HttpError } from '../../http.js';
 import { maskContact } from '../../util/mask.js';
+import { Pacer } from '../../util/pacer.js';
 import type { Adapter, Contact, HttpClient, Logger, SkipReason, SyncReport } from '../../types.js';
 
 /** Ganchos opcionais: a plataforma os usa para registrar etapas, o resultado de cada paciente e o progresso. */
@@ -42,12 +44,26 @@ export interface SyncOptions {
   sample?: number;
   /** Mostra nome/telefone/CPF sem máscara na prévia (uso local/CLI; nunca pelo webhook). */
   reveal?: boolean;
-  /** Pausa entre contatos enviados ao CRM. */
+  /** Intervalo MÍNIMO entre envios ao CRM. O ritmo aumenta sozinho se o CRM sinalizar sobrecarga (429/5xx). */
   delayMs: number;
   signal?: AbortSignal;
   sleep?: (ms: number) => Promise<void>;
   observer?: SyncObserver;
+  /**
+   * Memória do que já foi enviado a ESTE CRM (hash do payload por paciente). Com ela, só vai o que é novo ou mudou.
+   * Sem ela, envia todos (comportamento antigo).
+   */
+  fingerprints?: { load(): Map<string, { hash: string; at: number }>; set(key: string, hash: string): void };
+  /** Ignora a memória e reenvia todos (os enviados há mais tempo primeiro). */
+  full?: boolean;
+  /** Mesmo sem mudança, reenvia quem foi enviado há mais que isto (corrige divergências no CRM). Padrão: 7 dias. */
+  refreshAfterMs?: number;
+  /** Falhas SEGUIDAS no CRM que interrompem o envio (CRM fora do ar). Padrão: 25. */
+  maxConsecutiveFailures?: number;
 }
+
+const DEFAULT_REFRESH_MS = 7 * 86_400_000;
+const hashOf = (payload: unknown) => createHash('sha256').update(JSON.stringify(payload)).digest('base64url').slice(0, 22);
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const SAMPLE_MAX_BATCHES = 60; // no modo amostra não varre a clínica inteira atrás de N válidos
@@ -71,6 +87,8 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
     skipped: {},
     duplicates: 0,
     toSync: 0,
+    unchanged: 0,
+    pending: 0,
     synced: 0,
     failed: 0,
     fetchFailures: [],
@@ -151,20 +169,44 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
   }
   log.info('Busca concluída', { fetched: report.fetched, toSync: report.toSync, duplicados: report.duplicates, descartados: report.skipped });
 
-  // 2) Envio ao CRM
+  // 2) O que precisa ir ao CRM: novo, alterado, ou enviado há mais de `refreshAfterMs` (revalidação).
+  //    Os que nunca foram / foram há mais tempo vão PRIMEIRO: se a execução for interrompida (timeout, deploy),
+  //    a próxima continua de onde parou em vez de recomeçar do zero.
+  const now = Date.now();
+  const refreshAfter = o.refreshAfterMs ?? DEFAULT_REFRESH_MS;
+  const known = o.fingerprints?.load();
+  const entries = list.map((contact) => {
+    const hash = hashOf(o.crm ? o.crm.buildPayload(contact, adapter.crmOptions) : buildContactPayload(contact, adapter.crmOptions));
+    return { contact, hash, prev: known?.get(contact.sourceId) };
+  });
+  const forceAll = o.full || !known;
+  const toSend = entries
+    .filter((e) => forceAll || !e.prev || e.prev.hash !== e.hash || now - e.prev.at >= refreshAfter)
+    .sort((a, b) => (a.prev?.at ?? 0) - (b.prev?.at ?? 0)); // sort estável: sem histórico mantém a ordem do prontuário
+  report.pending = toSend.length;
+  report.unchanged = entries.length - toSend.length;
+  if (known) log.info('Comparação com o que já está no CRM', { novosOuAlterados: report.pending, semMudanca: report.unchanged, completo: !!o.full });
+
+  // 3) Envio ao CRM
   if (!o.dryRun) {
     if (!o.crm) throw new Error('Cliente do CRM não informado');
     const crm = o.crm;
+    const pacer = new Pacer(o.delayMs, sleep);
+    const maxConsecutive = o.maxConsecutiveFailures ?? 25;
+    let consecutive = 0;
     await step('Enviar contatos ao CRM', async () => {
-      for (let i = 0; i < list.length; i++) {
+      for (let i = 0; i < toSend.length; i++) {
         if (o.signal?.aborted) {
           report.aborted = true;
           break;
         }
-        const contact = list[i]!;
+        await pacer.wait(); // na 1ª chamada não espera: só marca o relógio
+        const { contact, hash } = toSend[i]!;
         try {
-          await crm.upsert(contact, adapter.crmOptions, o.signal);
+          await crm.upsert(contact, adapter.crmOptions, o.signal, (st) => pacer.observe(st));
           report.synced++;
+          consecutive = 0;
+          o.fingerprints?.set(contact.sourceId, hash);
           o.observer?.sent?.(contact, { ok: true });
         } catch (e) {
           if (o.signal?.aborted) {
@@ -172,19 +214,28 @@ export async function runSync(o: SyncOptions): Promise<SyncReport> {
             break;
           }
           report.failed++;
+          consecutive++;
           if (report.errorSamples.length < 10) report.errorSamples.push(`${contact.sourceId}: ${describeError(e)}`);
           o.observer?.sent?.(contact, { ok: false, error: describeError(e) });
+          // Token recusado vale para TODOS: insistir só gera milhares de erros iguais (e horas de chamadas inúteis)
+          if (e instanceof HttpError && (e.status === 401 || e.status === 403)) {
+            report.stopReason = `O CRM recusou o token (HTTP ${e.status}). Verifique o token do CRM desta clínica; os demais contatos não foram enviados.`;
+            break;
+          }
+          if (consecutive >= maxConsecutive) {
+            report.stopReason = `${consecutive} falhas seguidas ao enviar ao CRM (última: ${describeError(e)}). Envio interrompido para não insistir com o CRM instável; a próxima execução continua de onde parou.`;
+            break;
+          }
         }
-        o.observer?.progress?.(i + 1, list.length);
-        if ((i + 1) % 100 === 0) log.info('Progresso', { enviados: i + 1, total: list.length, falhas: report.failed });
-        if (i < list.length - 1) await sleep(o.delayMs);
+        o.observer?.progress?.(i + 1, toSend.length);
+        if ((i + 1) % 100 === 0) log.info('Progresso', { enviados: i + 1, total: toSend.length, falhas: report.failed, intervaloMs: pacer.intervalMs });
       }
     });
   }
 
   report.durationMs = Date.now() - started;
   const suspicious = report.fetched > 0 && unique.size === 0;
-  report.status = report.aborted ? 'aborted' : report.fetchFailures.length > 0 || report.failed > 0 || suspicious ? 'partial' : 'ok';
+  report.status = report.stopReason ? 'failed' : report.aborted ? 'aborted' : report.fetchFailures.length > 0 || report.failed > 0 || suspicious ? 'partial' : 'ok';
   const { preview: _omit, ...loggable } = report; // a prévia (mesmo mascarada) não vai para o log
   log.info('Sincronização finalizada', loggable);
   return report;

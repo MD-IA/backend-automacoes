@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import type { AttemptInfo } from '../http.js';
 import type { HttpClient, Logger } from '../types.js';
 import { ValidationError, type AutomationDef, type Level, type RunContext, type RunResult } from './automation.js';
 import { Redactor } from './redact.js';
 import type { Registry } from './registry.js';
-import type { ConnectionFull, ConnectionsStore, EventKind, Instance, InstancesStore, ItemStatus, RunRow, RunsStore, RunStatus, StateStore, TriggerType } from './stores.js';
+import type { ConnectionFull, ConnectionsStore, EffectsStore, EventKind, FingerprintStore, Instance, InstancesStore, ItemStatus, RunRow, RunsStore, RunStatus, StateStore, TriggerType } from './stores.js';
 
 export { ValidationError };
 
@@ -12,6 +13,14 @@ export class ConflictError extends Error {
   constructor(public readonly runId: string) {
     super('Já existe uma execução em andamento para esta chave de concorrência');
     this.name = 'ConflictError';
+  }
+}
+
+/** O servidor está desligando: quem chamou deve tentar de novo em instantes (HTTP 503). */
+export class ShuttingDownError extends Error {
+  constructor() {
+    super('Servidor encerrando (reinício): tente de novo em alguns segundos');
+    this.name = 'ShuttingDownError';
   }
 }
 
@@ -26,7 +35,7 @@ export interface StartRequest {
 
 export interface StartResult {
   run: RunRow;
-  /** Resolve com a execução já finalizada (nunca rejeita). */
+  /** Resolve com a execução já finalizada (NUNCA rejeita, nem se o banco falhar). */
   done: Promise<RunRow>;
 }
 
@@ -35,12 +44,20 @@ export interface EngineDeps {
   instances: InstancesStore;
   connections: ConnectionsStore;
   state: StateStore;
+  fingerprints?: FingerprintStore;
+  effects?: EffectsStore;
   registry: Registry;
   log: Logger;
   /** Cria o cliente HTTP; `onAttempt` recebe cada tentativa para entrar no log da execução. */
   makeHttp: (onAttempt: (a: AttemptInfo) => void) => HttpClient;
   /** Máximo de execuções ao mesmo tempo (o resto espera na fila). */
   maxConcurrent: number;
+  /** Chamado quando uma execução termina (alertas). Erros aqui nunca afetam a execução. */
+  onFinish?: (run: RunRow) => void;
+  /** Intervalo do batimento ("estou vivo") gravado no banco. */
+  heartbeatMs?: number;
+  /** Sem batimento por este tempo, a execução é considerada órfã (o processo dono morreu). */
+  staleMs?: number;
 }
 
 type AbortReason = 'cancel' | 'timeout' | 'shutdown';
@@ -62,23 +79,63 @@ const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(
 const issues = (e: { issues: Array<{ path: PropertyKey[]; message: string }> }): string =>
   e.issues.map((i) => (i.path.length ? `${i.path.map(String).join('.')}: ` : '') + i.message).join('; ');
 
+export const DEFAULT_STALE_MS = 90_000;
+const DEFAULT_HEARTBEAT_MS = 10_000;
+/** Depois de abortar, avisa no log se a automação não parar em até este tempo. */
+const STUBBORN_WARN_MS = 30_000;
+
+/** Identifica o processo dono das execuções: máquina/container + pid + sufixo aleatório (pid pode se repetir após reinício). */
+export const makeOwnerId = (): string => `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
+
+function pidRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM'; // existe, mas é de outro usuário
+  }
+}
+
 /**
- * Motor de execução: valida a entrada, impõe concorrência por chave, limita execuções simultâneas,
- * aplica timeout/cancelamento e grava TUDO (eventos, itens, status) para consulta posterior.
+ * O dono de uma execução ainda está vivo? Sem batimento recente: não. Na MESMA máquina/container dá para ter certeza
+ * pelo pid (um processo anterior que caiu é detectado na hora, sem esperar o batimento envelhecer).
+ */
+export function ownerAlive(owner: string | null, heartbeatAt: number | null, opts: { self?: string; now?: number; staleMs?: number } = {}): boolean {
+  if (!owner || heartbeatAt === null) return false;
+  if (opts.self && owner === opts.self) return true;
+  const [host, pidText] = owner.split(':');
+  const pid = Number(pidText);
+  if (host === hostname() && Number.isInteger(pid) && pid > 0) {
+    if (pid === process.pid) return false; // mesmo pid, outro sufixo: é um processo anterior a este
+    if (!pidRunning(pid)) return false;
+  }
+  return (opts.now ?? Date.now()) - heartbeatAt < (opts.staleMs ?? DEFAULT_STALE_MS);
+}
+
+/**
+ * Motor de execução: valida a entrada, impõe concorrência por chave (inclusive entre processos, via banco),
+ * limita execuções simultâneas, aplica timeout/cancelamento e grava TUDO (eventos, itens, status) para consulta posterior.
  */
 export class Engine {
+  /** Identidade deste processo nas execuções (coluna runs.owner). */
+  readonly owner = makeOwnerId();
   private readonly locks = new Map<string, Lock>();
   private readonly runtimes = new Map<string, Runtime>();
   private readonly slotWaiters: Array<() => void> = [];
-  private readonly pending = new Set<Promise<RunRow>>();
+  private readonly pending = new Set<Promise<unknown>>();
   private activeSlots = 0;
   private closing = false;
+  private heartbeatTimer?: NodeJS.Timeout;
 
   constructor(private readonly d: EngineDeps) {}
 
-  /** Inicia uma execução. Lança ValidationError (entrada/config inválida) ou ConflictError (já em andamento). */
+  /** O dono desta execução está vivo? (considera este processo e os demais) */
+  isOwnerAlive = (owner: string | null, heartbeatAt: number | null): boolean =>
+    ownerAlive(owner, heartbeatAt, { self: this.owner, staleMs: this.d.staleMs ?? DEFAULT_STALE_MS });
+
+  /** Inicia uma execução. Lança ValidationError (entrada/config inválida), ConflictError (já em andamento) ou ShuttingDownError. */
   start(req: StartRequest): StartResult {
-    if (this.closing) throw new Error('Servidor encerrando: não aceita novas execuções');
+    if (this.closing) throw new ShuttingDownError();
     const def = this.d.registry.get(req.automationId);
     if (!def) throw new ValidationError(`Automação "${req.automationId}" não existe`);
 
@@ -112,16 +169,26 @@ export class Engine {
     if (prev && (def.concurrency?.onConflict ?? 'reject') === 'reject') throw new ConflictError(prev.runId);
 
     const id = randomUUID();
-    this.d.runs.create({ id, automationId: def.id, automationVersion: def.version, instanceId: instance?.id, scope, trigger: req.trigger, input: redactor.deep(input), parentRunId: req.parentRunId });
+    // Trava entre PROCESSOS (ex.: `ctl run` em paralelo ao servidor): checagem + criação numa só transação
+    const created = this.d.runs.createExclusive(
+      { id, automationId: def.id, automationVersion: def.version, instanceId: instance?.id, scope, trigger: req.trigger, input: redactor.deep(input), parentRunId: req.parentRunId, concurrencyKey: lockKey, owner: this.owner },
+      this.isOwnerAlive,
+    );
+    if (created.conflictWith) throw new ConflictError(created.conflictWith);
 
     let release!: () => void;
     const myTurn = new Promise<void>((r) => (release = r));
     if (lockKey) this.locks.set(lockKey, { promise: myTurn, runId: id });
+    this.runtimes.set(id, { ac: new AbortController() });
+    this.ensureHeartbeat();
 
-    const done = this.execute({ id, def, instance, input, config, scope, trigger: req.trigger, redactor, prev, release, lockKey });
-    this.pending.add(done);
-    void done.finally(() => this.pending.delete(done));
-    return { run: this.d.runs.get(id)!, done };
+    const done = this.execute({ id, def, instance, input, config, scope, trigger: req.trigger, redactor, prev, release, lockKey }).catch((e) => {
+      // Último recurso: nada aqui pode virar rejeição solta (derrubaria o processo inteiro)
+      this.d.log.error('Falha interna ao finalizar a execução', { run: id, erro: errMsg(e) });
+      return this.safeGet(id) ?? this.fallbackRow(id, def, req, scope, errMsg(e));
+    });
+    this.track(done);
+    return { run: this.safeGet(id) ?? this.fallbackRow(id, def, req, scope), done };
   }
 
   /** Registra uma execução que NÃO chegou a rodar (ex.: agendamento pulado porque a anterior ainda roda). */
@@ -132,15 +199,24 @@ export class Engine {
     this.d.runs.create({ id, automationId: req.automationId, automationVersion: def?.version, instanceId: req.instanceId, scope, trigger: req.trigger, status });
     this.d.runs.addEvent({ runId: id, level: status === 'failed' ? 'error' : 'warn', kind: 'system', message });
     this.d.runs.finish(id, { status, error: status === 'failed' ? message : undefined, summary: { motivo: message }, itemsOk: 0, itemsFailed: 0, itemsSkipped: 0 });
-    return this.d.runs.get(id)!;
+    const row = this.d.runs.get(id)!;
+    this.notifyFinish(row);
+    return row;
   }
 
+  /** Cancela uma execução DESTE processo. Para execuções de outro processo, use requestCancel. */
   cancel(runId: string): boolean {
     const rt = this.runtimes.get(runId);
     if (!rt || rt.ac.signal.aborted) return false;
     rt.reason = 'cancel';
     rt.ac.abort();
     return true;
+  }
+
+  /** Cancela onde quer que a execução esteja: aqui na hora; em outro processo, no próximo batimento dele (≤ 10 s). */
+  requestCancel(runId: string): 'local' | 'remote' | false {
+    if (this.cancel(runId)) return 'local';
+    return this.d.runs.requestCancel(runId) ? 'remote' : false;
   }
 
   isRunning(runId: string): boolean {
@@ -151,7 +227,10 @@ export class Engine {
     return this.runtimes.size;
   }
 
-  /** Desligamento gracioso: pede para parar e espera até `timeoutMs`. O que não terminar vira "interrompido" no próximo boot. */
+  /**
+   * Desligamento: pede para parar e espera até `timeoutMs` (inclusive automações que demoram a obedecer).
+   * O que não terminar vira "interrompido" no próximo boot.
+   */
   async shutdown(timeoutMs = 25_000): Promise<void> {
     this.closing = true;
     for (const rt of this.runtimes.values()) {
@@ -159,9 +238,61 @@ export class Engine {
       rt.ac.abort();
     }
     await Promise.race([Promise.allSettled([...this.pending]), new Promise((r) => setTimeout(r, timeoutMs).unref())]);
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
   }
 
   // ───────────────────────────── execução ─────────────────────────────
+
+  private track(p: Promise<unknown>): void {
+    this.pending.add(p);
+    void p.finally(() => this.pending.delete(p)).catch(() => undefined);
+  }
+
+  private safeGet(id: string): RunRow | undefined {
+    try {
+      return this.d.runs.get(id);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private fallbackRow(id: string, def: AutomationDef, req: StartRequest, scope: string | undefined, error?: string): RunRow {
+    const now = Date.now();
+    return {
+      id, automationId: def.id, automationVersion: def.version, instanceId: req.instanceId ?? null, scope: scope ?? null, trigger: req.trigger,
+      status: error ? 'failed' : 'queued', input: null, summary: null, error: error ?? null, progress: null, itemsOk: 0, itemsFailed: 0, itemsSkipped: 0,
+      parentRunId: req.parentRunId ?? null, createdAt: now, startedAt: null, finishedAt: error ? now : null,
+    };
+  }
+
+  private notifyFinish(row: RunRow): void {
+    try {
+      this.d.onFinish?.(row);
+    } catch (e) {
+      this.d.log.warn('Falha no aviso de fim de execução', { erro: errMsg(e) });
+    }
+  }
+
+  /** Batimento: mantém as execuções deste processo "vivas" no banco e atende pedidos de cancelamento vindos de fora. */
+  private ensureHeartbeat(): void {
+    if (this.heartbeatTimer) return;
+    this.heartbeatTimer = setInterval(() => this.beat(), this.d.heartbeatMs ?? DEFAULT_HEARTBEAT_MS);
+    this.heartbeatTimer.unref();
+  }
+
+  /** Um ciclo do batimento (público para testes). */
+  beat(now = Date.now()): void {
+    try {
+      this.d.runs.heartbeat(this.owner, now);
+      for (const id of this.d.runs.cancelRequested(this.owner)) if (this.cancel(id)) this.d.log.info('Cancelamento pedido de fora atendido', { run: id });
+    } catch (e) {
+      this.d.log.warn('Falha no batimento das execuções', { erro: errMsg(e) });
+    }
+    if (this.runtimes.size === 0 && this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
 
   private async execute(p: {
     id: string;
@@ -177,8 +308,7 @@ export class Engine {
     lockKey?: string;
   }): Promise<RunRow> {
     const { id, def, instance, redactor } = p;
-    const rt: Runtime = { ac: new AbortController() };
-    this.runtimes.set(id, rt);
+    const rt = this.runtimes.get(id)!;
     const counters = { ok: 0, failed: 0, skipped: 0 };
     const log = this.d.log.child({ run: id, automation: def.id, scope: p.scope });
     const w = this.writer(id, redactor, log);
@@ -187,6 +317,8 @@ export class Engine {
     let status: RunStatus = 'ok';
     let error: string | undefined;
     let summary: unknown;
+    let work: Promise<unknown> | undefined;
+    let settled = false;
 
     try {
       if (p.prev) {
@@ -214,11 +346,19 @@ export class Engine {
       }
 
       const ctx = this.buildContext({ ...p, def, rt, counters, w });
-      const work = Promise.resolve().then(() => def.run(ctx));
-      work.catch(() => undefined); // se o timeout vencer a corrida, não deixa rejeição solta
+      work = Promise.resolve().then(() => def.run(ctx));
+      // registrado ANTES da corrida: quando a automação termina, `settled` vira true antes de a corrida resolver
+      work.then(
+        () => void (settled = true),
+        () => void (settled = true),
+      );
       const result = (await Promise.race([work, aborted(rt.ac.signal, rt)])) as RunResult | void;
       status = result?.status ?? 'ok';
       summary = result?.summary;
+      if (status === 'failed') {
+        error = redactor.text(result?.error ?? 'A automação terminou com falha');
+        w.event('error', 'system', `Falhou: ${error}`);
+      }
     } catch (e) {
       if (e instanceof AbortedError || rt.ac.signal.aborted) {
         const reason = (e instanceof AbortedError ? e.reason : rt.reason) ?? 'cancel';
@@ -233,14 +373,39 @@ export class Engine {
     } finally {
       if (timer) clearTimeout(timer);
       w.close();
-      this.d.runs.finish(id, { status, error, summary: summary === undefined ? undefined : redactor.deep(summary), itemsOk: counters.ok, itemsFailed: counters.failed, itemsSkipped: counters.skipped });
+      try {
+        this.d.runs.finish(id, { status, error, summary: summary === undefined ? undefined : redactor.deep(summary), itemsOk: counters.ok, itemsFailed: counters.failed, itemsSkipped: counters.skipped });
+      } catch (e) {
+        // banco indisponível (disco cheio…): registra e segue; o boot seguinte marca como "interrompida"
+        log.error('Não foi possível gravar o fim da execução', { erro: errMsg(e) });
+      }
       log.info(`Execução finalizada: ${status}`, { status, erro: error });
-      if (slot) this.releaseSlot();
-      this.runtimes.delete(id);
-      if (p.lockKey && this.locks.get(p.lockKey)?.runId === id) this.locks.delete(p.lockKey);
-      p.release();
+
+      // Trava, vaga e "está rodando" só são liberados quando o código da automação REALMENTE termina.
+      // Se ela ignorou o cancelamento/timeout, ninguém com a mesma chave começa enquanto ela ainda age.
+      const cleanup = () => {
+        if (slot) this.releaseSlot();
+        this.runtimes.delete(id);
+        if (p.lockKey && this.locks.get(p.lockKey)?.runId === id) this.locks.delete(p.lockKey);
+        p.release();
+      };
+      if (!work || settled) cleanup();
+      else {
+        const warn = setTimeout(() => log.warn(`A automação ainda não parou ${STUBBORN_WARN_MS / 1000}s depois de cancelada/expirada; a trava da execução continua presa até ela terminar`), STUBBORN_WARN_MS);
+        warn.unref();
+        const settling = work.then(
+          () => undefined,
+          () => undefined,
+        ).finally(() => {
+          clearTimeout(warn);
+          cleanup();
+        });
+        this.track(settling);
+      }
     }
-    return this.d.runs.get(id)!;
+    const row = this.safeGet(id) ?? this.fallbackRow(id, def, { automationId: def.id, trigger: p.trigger, instanceId: instance?.id }, p.scope, error);
+    this.notifyFinish(row);
+    return row;
   }
 
   private acquireSlot(): Promise<void> {
@@ -344,6 +509,8 @@ export class Engine {
       return c;
     };
 
+    const effects = this.d.effects;
+    const fingerprints = this.d.fingerprints;
     const level = (l: Level) => (message: string, data?: unknown) => w.event(l, 'log', message, data);
     return {
       runId: id,
@@ -396,10 +563,46 @@ export class Engine {
       tryConnection: (role) => resolveConnection(role, false),
       sleep: (ms) =>
         new Promise<void>((resolve, reject) => {
-          const t = setTimeout(resolve, ms);
-          p.rt.ac.signal.addEventListener('abort', () => (clearTimeout(t), reject(new AbortedError(p.rt.reason ?? 'cancel'))), { once: true });
+          const signal = p.rt.ac.signal;
+          if (signal.aborted) return reject(new AbortedError(p.rt.reason ?? 'cancel'));
+          const onAbort = () => (clearTimeout(t), reject(new AbortedError(p.rt.reason ?? 'cancel')));
+          // remove o ouvinte ao terminar normalmente (antes acumulava um por chamada em laços longos)
+          const t = setTimeout(() => (signal.removeEventListener('abort', onAbort), resolve()), ms);
+          signal.addEventListener('abort', onAbort, { once: true });
         }),
       redact: (s) => redactor.add(s),
+      async once(key, fn, opts) {
+        if (!effects) throw new Error('ctx.once indisponível: plataforma sem armazenamento de efeitos');
+        const existing = effects.get(stateOwner, key);
+        if (existing?.status === 'done') {
+          w.event('info', 'system', `Efeito "${key}" já executado antes: pulando`);
+          return { ran: false, result: existing.result as never };
+        }
+        if (existing?.status === 'pending') {
+          if ((opts?.onUncertain ?? 'skip') === 'skip') {
+            w.event('warn', 'system', `Efeito "${key}" foi iniciado por outra execução (${existing.runId ?? '?'}) que parou no meio: pulando para não repetir`);
+            return { ran: false, uncertain: true };
+          }
+          effects.release(stateOwner, key);
+        }
+        if (!effects.begin(stateOwner, key, id)) {
+          w.event('info', 'system', `Efeito "${key}" já está sendo executado por outra execução: pulando`);
+          return { ran: false };
+        }
+        try {
+          const result = await fn();
+          effects.done(stateOwner, key, result);
+          return { ran: true, result };
+        } catch (e) {
+          effects.release(stateOwner, key); // falhou de forma conhecida: pode tentar de novo depois
+          throw e;
+        }
+      },
+      fingerprints(namespace) {
+        if (!fingerprints) throw new Error('ctx.fingerprints indisponível: plataforma sem armazenamento');
+        const owner = `${def.id}:${namespace}`;
+        return { load: () => fingerprints.load(owner), set: (k, h) => fingerprints.set(owner, k, h), clear: () => fingerprints.clear(owner) };
+      },
     };
   }
 }

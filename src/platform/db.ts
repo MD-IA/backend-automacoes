@@ -26,8 +26,24 @@ export class DB {
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.raw = new DatabaseSync(path);
-    this.raw.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    // WAL + NORMAL: commit sem fsync (durável contra queda do PROCESSO; em queda de energia pode perder os últimos ms).
+    // journal_size_limit: o WAL volta a encolher depois de uma limpeza grande. cache/mmap/temp_store: menos E/S.
+    this.raw.exec(
+      'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;' +
+        'PRAGMA journal_size_limit = 67108864; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000;' +
+        (path === ':memory:' ? '' : 'PRAGMA mmap_size = 268435456;'),
+    );
     this.migrate();
+    this.optimize(true);
+  }
+
+  /** Estatísticas do planejador de consultas (barato; recomendado ao abrir e periodicamente). */
+  optimize(onOpen = false): void {
+    try {
+      this.raw.exec(onOpen ? 'PRAGMA optimize = 0x10002' : 'PRAGMA optimize');
+    } catch {
+      /* best-effort */
+    }
   }
 
   private stmt(sql: string): StatementSync {
@@ -45,6 +61,12 @@ export class DB {
 
   get<T>(sql: string, ...params: unknown[]): T | undefined {
     return this.stmt(sql).get(...params.map(bind)) as unknown as T | undefined;
+  }
+
+  /** Percorre o resultado sem carregar tudo na memória (CSV grande, por exemplo). */
+  *iterate<T>(sql: string, ...params: unknown[]): Generator<T> {
+    // statement próprio: um iterador aberto não pode compartilhar o statement do cache
+    yield* this.raw.prepare(sql).iterate(...params.map(bind)) as unknown as Iterable<T>;
   }
 
   run(sql: string, ...params: unknown[]): { changes: number; lastInsertRowid: number } {
