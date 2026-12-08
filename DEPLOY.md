@@ -120,10 +120,10 @@ Para limpar as variáveis do terminal: `unset API_TOKEN CRM_API_TOKEN`.
 
 O hub busca sozinho a configuração de cada conta (prontuário, tokens, automações ativas) no Supabase do painel. Para isso:
 
-1. **Função `hub_conta_config`**: rode no *SQL Editor* do Supabase do painel o arquivo
-   `painel/supabase/migrations/` (os dois arquivos, em ordem). O primeiro fecha o acesso público às funções do cofre e
-   move para o Vault os tokens que ainda estavam em texto puro; o segundo cria `hub_conta_config`, que só a service_role chama.
-   Depois que as edge functions estiverem prontas, `painel/supabase/manual/sincronizacao-no-hub.sql` aponta a sincronização para o hub.
+1. **Função `hub_conta_config`**: rode no *SQL Editor* do Supabase do painel o único arquivo de `painel/supabase/migrations/`.
+   Ele só **cria** uma função nova de leitura (nada do painel atual nem do n8n muda). Só a service_role consegue chamá-la.
+   Para desfazer: `drop function public.hub_conta_config(text, text);`
+   (`painel/supabase/depois/` tem ajustes de segurança que **não** devem ser rodados agora.)
 2. **Edge functions** (`execute-webhook` e a do agendamento): elas passam a mandar só os ids, com o segredo no header.
    Em *Edge Functions → Secrets*, crie `HUB_URL` (ex.: `https://sync.seudominio.com.br`) e `HUB_WEBHOOK_SECRET` (o segredo do passo 3).
    O novo `execute-webhook` está em `painel/supabase/functions/execute-webhook/index.ts` (para URLs do n8n continua igual);

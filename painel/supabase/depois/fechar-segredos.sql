@@ -1,3 +1,6 @@
+-- NÃO RODAR AINDA. Pode quebrar automações do n8n que leem os tokens em user_configs ou chamam
+-- get_config_secret/get_app_secret com a chave pública. Só depois de conferir os workflows do n8n.
+
 -- 1) Segurança: as funções que leem/gravam o Vault são SECURITY DEFINER no schema public.
 --    No Supabase, função nova em public pode ser executada por anon e authenticated por padrão:
 --    com a chave publishable (que está no JavaScript do painel e no cron), qualquer pessoa chamaria
