@@ -132,20 +132,20 @@ Pronto: entre com esse usuário e senha. Para criar outros usuários, trocar sen
 O que tem lá:
 
 - **Painel**: execuções das últimas 24 h e 7 dias, taxa de sucesso, o que está rodando (com progresso ao vivo) e o que precisa de atenção, mais um gráfico dos últimos 30 dias.
-- **Execuções**: lista com filtros (automação, instância, status, gatilho, período). Abra uma execução para ver **erros agrupados**,
+- **Execuções**: lista com filtros (automação, status, gatilho, período). Abra uma execução para ver **erros agrupados**,
   linha do tempo, todas as chamadas HTTP, o resultado de **cada paciente** (com exportação em CSV) e a entrada/resultado.
 - **Busca nos logs**: digite nome, telefone (com ou sem máscara), CPF ou um pedaço de erro e veja em qual execução apareceu.
-- **Automações, Instâncias, Conexões, Webhooks recebidos**: cadastre e ligue/desligue tudo sem usar o terminal (as credenciais ficam criptografadas e nunca são mostradas de volta).
+- **Automações, Conexões, Webhooks recebidos**: cada automação mostra a **URL do seu webhook** (com botão para copiar e para gerar outro token), as opções, as Conexões ligadas e o agendamento; ligue/desligue sem usar o terminal (as credenciais ficam criptografadas e nunca são mostradas de volta).
 
 Segurança: login obrigatório (5 erros bloqueiam por 15 minutos), sessão que expira em 12 h sem uso, cookie `HttpOnly`/`SameSite=Strict` (e `Secure` em HTTPS) e proteção CSRF.
 
-## Plataforma de automações (banco, conexões, instâncias, logs)
+## Plataforma de automações (banco, conexões, webhooks, logs)
 
 Além do Painel, o serviço agora é uma **plataforma de automações** (veja `ARQUITETURA.md`): guarda cada execução e seus logs
 por 30 dias, permite agendar e guardar credenciais criptografadas. Os dados ficam no **volume `app_data`** (`/data`), que sobrevive
 a atualizações. O `setup.sh` gera a `APP_SECRET_KEY` (chave que criptografa as credenciais): **copie-a do `.env` para um lugar seguro**.
 
-Enquanto a interface web não existe, você administra por um comando dentro da VPS (na pasta do projeto). Dica: crie um atalho.
+Além da interface web, você administra tudo por um comando dentro da VPS (na pasta do projeto). Dica: crie um atalho.
 
 ```bash
 alias ctl='docker compose exec -it sync-contatos node dist/ctl.js'
@@ -156,6 +156,21 @@ Ver as automações e o que cada uma aceita:
 ```bash
 ctl automations
 ```
+
+Toda automação já nasce com a **sua configuração e o seu webhook** (nada de criar instância). Para ver a URL do webhook de entrada
+(com o token) e o estado de uma automação, no painel (página da automação) ou aqui:
+
+```bash
+ctl automation:show --id=sincronizar-pacientes
+```
+
+O resultado traz `POST https://<seu-dominio>/hooks/sincronizar-pacientes/<token>`. Quem chamar essa URL dispara a automação com o corpo
+do POST (o token é a senha: não compartilhe; `ctl automation:token --id=...` gera outro e o antigo para de funcionar). Aqui entram as credenciais da clínica
+no corpo, como o Painel faz; ou deixe as credenciais guardadas nas Conexões, como abaixo.
+
+> **Atualizando de uma versão com instâncias?** As URLs `/hooks/<instância>/<token>` não existem mais: troque nos sistemas que chamavam por `/hooks/<automação>/<token>`.
+> O banco é migrado sozinho: a automação que tinha exatamente uma instância mantém configuração, conexões, agendamento e token; as que tinham várias
+> começam com o padrão (a tabela `instances` permanece intacta no banco, só como legado).
 
 **Exemplo: sincronizar uma clínica Feegow todo dia às 6h, sem depender do Painel.** Cadastre as credenciais (o valor é pedido sem
 aparecer na tela e fica criptografado):
@@ -168,21 +183,24 @@ ctl connection:add --id=feegow-clinica-x --system=feegow --name="Feegow Clínica
 ctl connection:add --id=crm-clinica-x --system=infinitecrm --name="CRM Clínica X" --keys=token
 ```
 
-Crie a instância (automação + clínica + credenciais + horário) e ligue:
+Ligue as credenciais à automação e defina o horário (a automação já nasce **ligada**; `automation:disable` pausa webhook e agendamento):
 
 ```bash
-ctl instance:add --id=sync-clinica-x --automation=sincronizar-pacientes --name="Clínica X" --scope=clinica-x --connect=prontuario=feegow-clinica-x,crm=crm-clinica-x --cron="0 6 * * *"
+ctl automation:set --id=sincronizar-pacientes --connect=prontuario=feegow-clinica-x,crm=crm-clinica-x --cron="0 6 * * *"
 ```
 
 ```bash
-ctl instance:enable --id=sync-clinica-x
+ctl automation:enable --id=sincronizar-pacientes
 ```
 
 Testar agora, só com 5 pacientes e sem enviar nada ao CRM:
 
 ```bash
-ctl run --instance=sync-clinica-x --input='{"sample":5,"dry_run":true}'
+ctl run --automation=sincronizar-pacientes --input='{"sample":5,"dry_run":true}'
 ```
+
+Cada automação tem **um** conjunto de Conexões padrão, usado quando o corpo do webhook não traz as credenciais. Para várias clínicas pelo mesmo webhook, cada chamador envia
+`api_token`, `crm_api_token` e `conta_id` da sua clínica no corpo.
 
 **Investigar erros** (guardado por 30 dias):
 

@@ -8,7 +8,7 @@ import { deriveKey } from '../src/platform/crypto.js';
 import { DB } from '../src/platform/db.js';
 import { ConflictError, Engine, ValidationError } from '../src/platform/engine.js';
 import { Registry } from '../src/platform/registry.js';
-import { ConnectionsStore, InstancesStore, RunsStore, StateStore } from '../src/platform/stores.js';
+import { ConnectionsStore, RunsStore, SettingsStore, StateStore } from '../src/platform/stores.js';
 import type { HttpClient } from '../src/types.js';
 
 const deferred = <T = void>() => {
@@ -20,17 +20,17 @@ const deferred = <T = void>() => {
 function setup(defs: AutomationDef[], opts: { maxConcurrent?: number; makeHttp?: (onAttempt: any) => HttpClient } = {}) {
   const db = new DB(':memory:');
   const runs = new RunsStore(db);
-  const instances = new InstancesStore(db);
+  const settings = new SettingsStore(db);
   const connections = new ConnectionsStore(db, deriveKey('chave-mestra-de-teste-bem-comprida-1'));
   const state = new StateStore(db);
   const registry = new Registry();
   defs.forEach((d) => registry.register(d));
   const engine = new Engine({
-    runs, instances, connections, state, registry, log: silentLogger,
+    runs, settings, connections, state, registry, log: silentLogger,
     makeHttp: opts.makeHttp ?? (() => ({ request: async () => ({ status: 200, json: {} }) })),
     maxConcurrent: opts.maxConcurrent ?? 8,
   });
-  return { db, runs, instances, connections, state, registry, engine };
+  return { db, runs, settings, connections, state, registry, engine };
 }
 
 const basic = defineAutomation({
@@ -256,50 +256,44 @@ test('conexões: papel declarado, sistema validado, segredo censurado depois de 
       return { summary: { sistema: c.system, base: c.config.baseUrl } };
     },
   });
-  const { engine, runs, connections, instances } = setup([usa]);
+  const { engine, runs, connections, settings } = setup([usa]);
   connections.create({ id: 'crm-x', system: 'infinitecrm', name: 'CRM X', secrets: { token: 'credencial_sintetica_super_secreta' }, config: { baseUrl: 'https://crm.test' } });
   connections.create({ id: 'feegow-x', system: 'feegow', name: 'FG', secrets: { token: 'x' } });
-  instances.create({ id: 'inst-ok', automationId: 'usa-conexao', name: 'ok', connections: { crm: 'crm-x' } });
-  instances.create({ id: 'inst-errada', automationId: 'usa-conexao', name: 'errada', connections: { crm: 'feegow-x' } });
-  instances.create({ id: 'inst-sem', automationId: 'usa-conexao', name: 'sem' });
+  const start = () => engine.start({ automationId: 'usa-conexao', trigger: 'manual' }).done;
 
-  const ok = await engine.start({ automationId: 'usa-conexao', instanceId: 'inst-ok', trigger: 'manual' }).done;
+  settings.update('usa-conexao', { connections: { crm: 'crm-x' } });
+  const ok = await start();
   assert.equal(ok.status, 'ok');
   assert.deepEqual(ok.summary, { sistema: 'infinitecrm', base: 'https://crm.test' });
   assert.ok(!JSON.stringify(runs.events(ok.id)).includes('credencial_sintetica_super_secreta'));
 
-  const errada = await engine.start({ automationId: 'usa-conexao', instanceId: 'inst-errada', trigger: 'manual' }).done;
-  assert.match(errada.error!, /aceita: infinitecrm/);
-  const sem = await engine.start({ automationId: 'usa-conexao', instanceId: 'inst-sem', trigger: 'manual' }).done;
-  assert.match(sem.error!, /não tem a conexão "crm"/);
-  const avulsa = await engine.start({ automationId: 'usa-conexao', trigger: 'webhook' }).done;
-  assert.match(avulsa.error!, /sem instância/);
+  settings.update('usa-conexao', { connections: { crm: 'feegow-x' } });
+  assert.match((await start()).error!, /aceita: infinitecrm/);
+  settings.update('usa-conexao', { connections: {} });
+  assert.match((await start()).error!, /não tem a conexão "crm" configurada/);
 });
 
-test('estado persistente: por instância, sobrevive entre execuções, isolado entre instâncias', async () => {
+test('estado persistente: por automação e escopo, sobrevive entre execuções, isolado entre escopos', async () => {
   const cont = defineAutomation({
     id: 'contador', name: 'C', version: '1',
     async run(ctx) { const n = (ctx.state.get<number>('n') ?? 0) + 1; ctx.state.set('n', n); return { summary: { n } }; },
   });
-  const { engine, instances } = setup([cont]);
-  instances.create({ id: 'a1', automationId: 'contador', name: 'A' });
-  instances.create({ id: 'b1', automationId: 'contador', name: 'B' });
-  const run = async (id?: string) => (await engine.start({ automationId: 'contador', instanceId: id, trigger: 'manual' }).done).summary as { n: number };
+  const { engine } = setup([cont]);
+  const run = async (scope?: string) => (await engine.start({ automationId: 'contador', scope, trigger: 'manual' }).done).summary as { n: number };
   assert.equal((await run('a1')).n, 1);
   assert.equal((await run('a1')).n, 2);
   assert.equal((await run('b1')).n, 1);
-  assert.equal((await run()).n, 1, 'avulsa tem estado próprio');
+  assert.equal((await run()).n, 1, 'sem escopo tem estado próprio');
 });
 
-test('config da instância é validada com zod', () => {
+test('config da automação é validada com zod', () => {
   const comCfg = defineAutomation({ id: 'cfg', name: 'Cfg', version: '1', config: z.object({ horas: z.number().min(1) }), async run() {} });
-  const { engine, instances } = setup([comCfg]);
-  instances.create({ id: 'i1', automationId: 'cfg', name: 'i', config: { horas: 0 } });
-  assert.throws(() => engine.start({ automationId: 'cfg', instanceId: 'i1', trigger: 'manual' }), /Configuração da instância inválida: horas/);
-  instances.create({ id: 'i2', automationId: 'cfg', name: 'i', config: { horas: 2 } });
-  engine.start({ automationId: 'cfg', instanceId: 'i2', trigger: 'manual' });
-  instances.create({ id: 'i3', automationId: 'basica', name: 'x' });
-  assert.throws(() => engine.start({ automationId: 'cfg', instanceId: 'i3', trigger: 'manual' }), /outra automação/);
+  const { engine, settings } = setup([comCfg]);
+  settings.update('cfg', { config: { horas: 0 } });
+  assert.throws(() => engine.start({ automationId: 'cfg', trigger: 'manual' }), /Configuração da automação inválida: horas/);
+  settings.update('cfg', { config: { horas: 2 } });
+  engine.start({ automationId: 'cfg', trigger: 'manual' });
+  assert.throws(() => engine.start({ automationId: 'nao-existe', trigger: 'manual' }), /não existe/);
 });
 
 test('record(): registra execução que não rodou (ignorada/falha) para aparecer na interface', () => {

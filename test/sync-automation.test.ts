@@ -154,14 +154,14 @@ test('dry_run pelo Painel: não exige token do CRM e não chama o CRM; amostra d
   await t.close();
 });
 
-test('via instância: tokens vêm das Conexões criptografadas, sem passar pelo gatilho; segredos nunca vazam', async () => {
+test('via configuração da automação: tokens vêm das Conexões criptografadas, sem passar pelo gatilho; segredos nunca vazam', async () => {
   const t = await boot(fgOk(feegowPatients(2)));
-  const { connections, instances, engine, runs } = t.platform;
+  const { connections, settings, engine, runs } = t.platform;
   connections.create({ id: 'feegow-dorta', system: 'feegow', name: 'Feegow Dorta', secrets: { token: 'FEEGOW-TOKEN-DA-CONEXAO' } });
   connections.create({ id: 'crm-dorta', system: 'infinitecrm', name: 'CRM Dorta', secrets: { token: 'CRM-TOKEN-DA-CONEXAO' }, config: { baseUrl: 'https://crm.exemplo.test' } });
-  instances.create({ id: 'sync-dorta', automationId: 'sincronizar-pacientes', name: 'Dorta', scope: 'clinica-dorta', connections: { prontuario: 'feegow-dorta', crm: 'crm-dorta' } });
+  settings.update('sincronizar-pacientes', { connections: { prontuario: 'feegow-dorta', crm: 'crm-dorta' } });
 
-  const { done } = engine.start({ automationId: 'sincronizar-pacientes', instanceId: 'sync-dorta', trigger: 'schedule' });
+  const { done } = engine.start({ automationId: 'sincronizar-pacientes', scope: 'clinica-dorta', trigger: 'schedule' });
   const run = await done;
   assert.equal(run.status, 'ok');
   assert.equal(run.scope, 'clinica-dorta');
@@ -177,25 +177,54 @@ test('via instância: tokens vêm das Conexões criptografadas, sem passar pelo 
 
 test('sem credenciais em lugar nenhum: falha com mensagem que diz o que fazer', async () => {
   const t = await boot(fgOk());
-  const { instances, engine } = t.platform;
-  instances.create({ id: 'sem-nada', automationId: 'sincronizar-pacientes', name: 'x', config: { prontuario: 'feegow' } });
-  const run = await engine.start({ automationId: 'sincronizar-pacientes', instanceId: 'sem-nada', trigger: 'manual' }).done;
+  const { settings, engine } = t.platform;
+  settings.update('sincronizar-pacientes', { config: { prontuario: 'feegow' } });
+  const run = await engine.start({ automationId: 'sincronizar-pacientes', trigger: 'manual' }).done;
   assert.equal(run.status, 'failed');
   assert.match(run.error!, /Sem token do prontuário/);
   await t.close();
 });
 
-test('ping-http: automação sem relação com pacientes roda na mesma plataforma (config da instância + agendamento)', async () => {
+test('ping-http: automação sem relação com pacientes roda na mesma plataforma (configuração da automação + agendamento)', async () => {
   const t = await boot((r: HttpRequest) => ok({ url: r.url }));
-  const { instances, engine, runs } = t.platform;
-  instances.create({ id: 'ping-site', automationId: 'ping-http', name: 'Site', config: { url: 'https://exemplo.test/saude' }, enabled: true, scheduleCron: '* * * * *' });
-  const run = await engine.start({ automationId: 'ping-http', instanceId: 'ping-site', trigger: 'manual' }).done;
+  const { settings, engine, runs } = t.platform;
+  settings.update('ping-http', { config: { url: 'https://exemplo.test/saude' }, enabled: true, scheduleCron: '* * * * *' });
+  const run = await engine.start({ automationId: 'ping-http', trigger: 'manual' }).done;
   assert.equal(run.status, 'ok');
   assert.deepEqual(run.summary, { url: 'https://exemplo.test/saude', status: 200 });
   assert.deepEqual([run.itemsOk, run.itemsFailed], [1, 0]);
   assert.ok(runs.events(run.id).some((e) => e.message.startsWith('✔ Chamar a URL')));
   // config inválida (status fora da faixa) é recusada
-  instances.create({ id: 'ping-ruim', automationId: 'ping-http', name: 'ruim', config: { url: 'https://x.test', statusEsperado: 999 } });
-  assert.throws(() => engine.start({ automationId: 'ping-http', instanceId: 'ping-ruim', trigger: 'manual' }), /Configuração da instância inválida/);
+  settings.update('ping-http', { config: { url: 'https://x.test', statusEsperado: 999 } });
+  assert.throws(() => engine.start({ automationId: 'ping-http', trigger: 'manual' }), /Configuração da automação inválida/);
+  await t.close();
+});
+
+test('webhook de entrada da automação: prontuario_type no corpo, credenciais só da Conexão ligada; corpo inválido falha sem retry', async () => {
+  const t = await boot(fgOk(feegowPatients(2)));
+  const { connections, settings, inbox, runs } = t.platform;
+  connections.create({ id: 'feegow-dorta', system: 'feegow', name: 'Feegow Dorta', secrets: { token: 'FEEGOW-TOKEN-DA-CONEXAO' } });
+  connections.create({ id: 'crm-dorta', system: 'infinitecrm', name: 'CRM Dorta', secrets: { token: 'CRM-TOKEN-DA-CONEXAO' } });
+  settings.update('sincronizar-pacientes', { connections: { prontuario: 'feegow-dorta', crm: 'crm-dorta' } });
+  const url = `/hooks/sincronizar-pacientes/${settings.ensure('sincronizar-pacientes').webhookToken}`;
+  const hook = (body: unknown) => fetch(t.base + url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); // sem x-webhook-secret: vale o token
+
+  const ok1 = await hook({ prontuario_type: 'feegow', conta_id: 'clinica-dorta' });
+  assert.equal(ok1.status, 202);
+  const { inboxId } = (await ok1.json()) as { inboxId: number };
+  for (let i = 0; i < 400 && inbox.get(inboxId)!.status !== 'done'; i++) await new Promise((x) => setTimeout(x, 5));
+  assert.equal(inbox.get(inboxId)!.status, 'done');
+  const run = runs.get(inbox.get(inboxId)!.runId!)!;
+  assert.equal(run.trigger, 'inbox');
+  assert.equal(run.scope, 'clinica-dorta');
+  assert.equal(t.http.calls[0]!.headers?.['X-Access-Token'], 'FEEGOW-TOKEN-DA-CONEXAO');
+  assert.equal(t.http.calls.filter(isCrm).length, 2);
+
+  const bad = await hook({ prontuario_type: 'tasy' });
+  assert.equal(bad.status, 202, 'a validação do corpo acontece na fila, depois de gravar');
+  const badId = ((await bad.json()) as { inboxId: number }).inboxId;
+  for (let i = 0; i < 400 && inbox.get(badId)!.status !== 'failed'; i++) await new Promise((x) => setTimeout(x, 5));
+  assert.equal(inbox.get(badId)!.attempts, 1, 'sem retry');
+  assert.match(inbox.get(badId)!.reason!, /Entrada inválida: prontuario_type inválido/);
   await t.close();
 });

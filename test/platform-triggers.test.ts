@@ -26,7 +26,7 @@ const until = async (fn: () => boolean, ms = 2000) => {
 
 // ───────────── agendador ─────────────
 
-const cronAuto = (run: AutomationDef['run'] = async () => ({ summary: { ok: true } })) => defineAutomation({ id: 'diaria', name: 'Diária', version: '1', triggers: { schedule: true }, run });
+const cronAuto = (run: AutomationDef['run'] = async () => ({ summary: { ok: true } })) => defineAutomation({ id: 'diaria', name: 'Diária', version: '1', scopeOf: () => 'clinica-x', triggers: { schedule: true }, run });
 
 test('nextFire respeita o fuso (08:00 em São Paulo = 11:00 UTC) e valida cron', () => {
   assert.equal(new Date(nextFire('0 8 * * *', 'America/Sao_Paulo', Date.parse('2026-12-08T12:00:00Z'))).toISOString(), '2026-12-09T11:00:00.000Z');
@@ -36,35 +36,35 @@ test('nextFire respeita o fuso (08:00 em São Paulo = 11:00 UTC) e valida cron',
 
 test('agendador: 1º ciclo só marca a próxima; dispara quando chega a hora; recalcula; pula perdidas', async () => {
   const p = await mk([cronAuto()]);
-  p.instances.create({ id: 'diaria-x', automationId: 'diaria', name: 'X', scope: 'clinica-x', enabled: true, scheduleCron: '0 8 * * *', scheduleTz: 'America/Sao_Paulo' });
+  p.settings.update('diaria', { enabled: true, scheduleCron: '0 8 * * *', scheduleTz: 'America/Sao_Paulo' });
   const t0 = Date.parse('2026-12-08T10:00:00Z'); // 07:00 em São Paulo
   assert.deepEqual(p.scheduler.tick(t0), []);
-  assert.equal(new Date(p.instances.get('diaria-x')!.nextRunAt!).toISOString(), '2026-12-08T11:00:00.000Z');
+  assert.equal(new Date(p.settings.get('diaria')!.nextRunAt!).toISOString(), '2026-12-08T11:00:00.000Z');
   assert.deepEqual(p.scheduler.tick(Date.parse('2026-12-08T10:59:59Z')), []);
 
   // servidor "ficou fora" por 3 dias: dispara UMA vez (não 3) e agenda o próximo a partir de agora
-  assert.deepEqual(p.scheduler.tick(Date.parse('2026-12-11T12:30:00Z')), ['diaria-x']);
-  assert.equal(new Date(p.instances.get('diaria-x')!.nextRunAt!).toISOString(), '2026-12-12T11:00:00.000Z');
+  assert.deepEqual(p.scheduler.tick(Date.parse('2026-12-11T12:30:00Z')), ['diaria']);
+  assert.equal(new Date(p.settings.get('diaria')!.nextRunAt!).toISOString(), '2026-12-12T11:00:00.000Z');
   await until(() => p.runs.list({ status: 'ok' }).length === 1);
   const r = p.runs.list()[0]!;
   assert.equal(r.trigger, 'schedule');
   assert.equal(r.scope, 'clinica-x');
-  assert.equal(r.instanceId, 'diaria-x');
+  assert.equal(r.automationId, 'diaria');
   assert.deepEqual(p.scheduler.tick(Date.parse('2026-12-11T12:31:00Z')), []);
   await p.stop();
 });
 
-test('agendador: instância desligada não dispara; mudar o cron zera a próxima execução', async () => {
+test('agendador: automação desligada não dispara; mudar o cron zera a próxima execução', async () => {
   const p = await mk([cronAuto()]);
-  p.instances.create({ id: 'desligada', automationId: 'diaria', name: 'D', enabled: false, scheduleCron: '* * * * *' });
+  p.settings.update('diaria', { enabled: false, scheduleCron: '* * * * *' });
   p.scheduler.tick(Date.now());
   p.scheduler.tick(Date.now() + 120_000);
   assert.equal(p.runs.list().length, 0);
-  p.instances.setEnabled('desligada', true);
+  p.settings.setEnabled('diaria', true);
   p.scheduler.tick(1_000_000);
-  assert.ok(p.instances.get('desligada')!.nextRunAt);
-  p.instances.update('desligada', { scheduleCron: '0 9 * * *' });
-  assert.equal(p.instances.get('desligada')!.nextRunAt, null);
+  assert.ok(p.settings.get('diaria')!.nextRunAt);
+  p.settings.update('diaria', { scheduleCron: '0 9 * * *' });
+  assert.equal(p.settings.get('diaria')!.nextRunAt, null);
   await p.stop();
 });
 
@@ -73,10 +73,10 @@ test('agendador: disparo pulado quando a anterior ainda roda fica REGISTRADO com
   const gate = new Promise<void>((r) => (release = r));
   const lenta = defineAutomation({ id: 'lenta', name: 'L', version: '1', triggers: { schedule: true }, concurrency: { key: () => 'unica' }, async run() { await gate; } });
   const p = await mk([lenta]);
-  p.instances.create({ id: 'l1', automationId: 'lenta', name: 'L1', enabled: true, scheduleCron: '* * * * *' });
+  p.settings.update('lenta', { scheduleCron: '* * * * *' });
   const t = Date.parse('2026-12-08T10:00:10Z');
   p.scheduler.tick(t); // marca
-  assert.deepEqual(p.scheduler.tick(t + 60_000), ['l1']); // dispara e fica rodando
+  assert.deepEqual(p.scheduler.tick(t + 60_000), ['lenta']); // dispara e fica rodando
   assert.deepEqual(p.scheduler.tick(t + 120_000), []); // conflito
   const ign = p.runs.list({ status: 'ignored' });
   assert.equal(ign.length, 1);
@@ -89,15 +89,15 @@ test('agendador: config inválida e cron inválido não derrubam o ciclo', async
   const comCfg = defineAutomation({ id: 'comcfg', name: 'C', version: '1', triggers: { schedule: true }, config: z.object({ n: z.number() }), async run() {} });
   const semAgenda = defineAutomation({ id: 'sem-agenda', name: 'S', version: '1', async run() {} });
   const p = await mk([comCfg, semAgenda, cronAuto()]);
-  p.instances.create({ id: 'cfg-ruim', automationId: 'comcfg', name: 'x', enabled: true, scheduleCron: '* * * * *', config: { n: 'texto' } });
-  p.instances.create({ id: 'cron-ruim', automationId: 'diaria', name: 'x', enabled: true, scheduleCron: 'xyz' });
-  p.instances.create({ id: 'sem', automationId: 'sem-agenda', name: 'x', enabled: true, scheduleCron: '* * * * *' });
+  p.settings.update('comcfg', { scheduleCron: '* * * * *', config: { n: 'texto' } });
+  p.settings.update('diaria', { scheduleCron: 'xyz' });
+  p.settings.update('sem-agenda', { scheduleCron: '* * * * *' });
   const t = Date.parse('2026-12-08T10:00:10Z');
   p.scheduler.tick(t);
   p.scheduler.tick(t + 60_000);
   const failed = p.runs.list({ status: 'failed' });
   assert.equal(failed.length, 1);
-  assert.match(failed[0]!.error!, /Configuração da instância inválida/);
+  assert.match(failed[0]!.error!, /Configuração da automação inválida/);
   await p.stop();
 });
 
@@ -114,8 +114,7 @@ const msgAuto = (run: AutomationDef['run'], inbound: Record<string, unknown> = {
 test('fila de entrada: vira execução com o payload, marca como feita e guarda o id da execução', async () => {
   const vistos: string[] = [];
   const p = await mk([msgAuto(async (ctx) => { vistos.push(ctx.input.texto); return { summary: { eco: ctx.input.texto } }; })]);
-  p.instances.create({ id: 'in-1', automationId: 'recebe-msg', name: 'in', enabled: true });
-  const { id } = p.inbox.enqueue({ instanceId: 'in-1', idempotencyKey: 'm1', payload: { messageId: 'm1', texto: 'oi' } });
+  const { id } = p.inbox.enqueue({ automationId: 'recebe-msg', idempotencyKey: 'm1', payload: { messageId: 'm1', texto: 'oi' } });
   p.inboxWorker.tick();
   await until(() => p.inbox.get(id)!.status === 'done');
   assert.deepEqual(vistos, ['oi']);
@@ -124,34 +123,32 @@ test('fila de entrada: vira execução com o payload, marca como feita e guarda 
   await p.stop();
 });
 
-test('fila de entrada: resultado "ignorado" fica ignorado com o motivo; instância desligada também', async () => {
+test('fila de entrada: resultado "ignorado" fica ignorado com o motivo; automação desligada também', async () => {
   const p = await mk([msgAuto(async () => ({ status: 'ignored', summary: { motivo: 'não é paciente' } }))]);
-  p.instances.create({ id: 'in-1', automationId: 'recebe-msg', name: 'in', enabled: true });
-  const a = p.inbox.enqueue({ instanceId: 'in-1', payload: { messageId: 'a', texto: 'x' } });
+  const a = p.inbox.enqueue({ automationId: 'recebe-msg', payload: { messageId: 'a', texto: 'x' } });
   p.inboxWorker.tick();
   await until(() => p.inbox.get(a.id)!.status === 'ignored');
   assert.equal(p.inbox.get(a.id)!.reason, 'não é paciente');
 
-  p.instances.setEnabled('in-1', false);
-  const b = p.inbox.enqueue({ instanceId: 'in-1', payload: { messageId: 'b', texto: 'x' } });
+  p.settings.setEnabled('recebe-msg', false);
+  const b = p.inbox.enqueue({ automationId: 'recebe-msg', payload: { messageId: 'b', texto: 'x' } });
   p.inboxWorker.tick();
   await until(() => p.inbox.get(b.id)!.status === 'ignored');
-  assert.equal(p.inbox.get(b.id)!.reason, 'Instância desligada');
+  assert.equal(p.inbox.get(b.id)!.reason, 'Automação desligada');
   await p.stop();
 });
 
 test('fila de entrada: falha tenta de novo e esgota; depois de recuperar, conclui', async () => {
   let n = 0;
   const p = await mk([msgAuto(async () => { n++; if (n < 3) throw new Error('CRM fora do ar'); })]);
-  p.instances.create({ id: 'in-1', automationId: 'recebe-msg', name: 'in', enabled: true });
-  const ok = p.inbox.enqueue({ instanceId: 'in-1', payload: { messageId: 'a', texto: 'x' } });
+  const ok = p.inbox.enqueue({ automationId: 'recebe-msg', payload: { messageId: 'a', texto: 'x' } });
   for (let i = 0; i < 40 && p.inbox.get(ok.id)!.status !== 'done'; i++) { p.inboxWorker.tick(); await wait(15); }
   assert.equal(p.inbox.get(ok.id)!.status, 'done');
   assert.equal(n, 3);
   assert.equal(p.inbox.get(ok.id)!.attempts, 3);
 
   n = -100; // sempre falha
-  const bad = p.inbox.enqueue({ instanceId: 'in-1', payload: { messageId: 'b', texto: 'x' } });
+  const bad = p.inbox.enqueue({ automationId: 'recebe-msg', payload: { messageId: 'b', texto: 'x' } });
   for (let i = 0; i < 60 && p.inbox.get(bad.id)!.status !== 'failed'; i++) { p.inboxWorker.tick(); await wait(15); }
   const row = p.inbox.get(bad.id)!;
   assert.equal(row.status, 'failed');
@@ -162,8 +159,7 @@ test('fila de entrada: falha tenta de novo e esgota; depois de recuperar, conclu
 
 test('fila de entrada: payload inválido falha direto (sem retry) e deixa execução "falhou" para investigar', async () => {
   const p = await mk([msgAuto(async () => {})]);
-  p.instances.create({ id: 'in-1', automationId: 'recebe-msg', name: 'in', enabled: true });
-  const r = p.inbox.enqueue({ instanceId: 'in-1', payload: { formato: 'estranho' } });
+  const r = p.inbox.enqueue({ automationId: 'recebe-msg', payload: { formato: 'estranho' } });
   p.inboxWorker.tick();
   await until(() => p.inbox.get(r.id)!.status === 'failed');
   assert.equal(p.inbox.get(r.id)!.attempts, 1);
@@ -182,9 +178,8 @@ test('fila de entrada: ocupado (concorrência "reject") não gasta tentativa', a
     async run(ctx) { if (ctx.input.messageId === '1') await gate; },
   });
   const p = await mk([a]);
-  p.instances.create({ id: 'in-1', automationId: 'recebe-msg', name: 'in', enabled: true });
-  const m1 = p.inbox.enqueue({ instanceId: 'in-1', payload: { messageId: '1' } });
-  const m2 = p.inbox.enqueue({ instanceId: 'in-1', payload: { messageId: '2' } });
+  const m1 = p.inbox.enqueue({ automationId: 'recebe-msg', payload: { messageId: '1' } });
+  const m2 = p.inbox.enqueue({ automationId: 'recebe-msg', payload: { messageId: '2' } });
   p.inboxWorker.tick();
   await until(() => p.inbox.get(m2.id)!.reason === 'Ocupado: aguardando a execução anterior');
   assert.equal(p.inbox.get(m2.id)!.status, 'pending');
@@ -257,17 +252,17 @@ test('rotas: /health aberto; /webhook e /jobs exigem segredo; validação 400; c
   await p.stop();
 });
 
-test('rotas: /hooks autentica pelo token da instância, guarda ANTES de responder, deduplica e respeita liga/desliga', async () => {
+test('rotas: /hooks autentica pelo token da automação, guarda ANTES de responder, deduplica e respeita liga/desliga', async () => {
   const vistos: string[] = [];
   const p = await mk([msgAuto(async (ctx) => { vistos.push(ctx.input.messageId); })]);
-  const inst = p.instances.create({ id: 'crm-x', automationId: 'recebe-msg', name: 'CRM X', enabled: true });
+  const st = p.settings.ensure('recebe-msg');
   const { base, close } = await serve(p);
-  const url = `${base}/hooks/crm-x/${inst.webhookToken}`;
+  const url = `${base}/hooks/recebe-msg/${st.webhookToken}`;
   const msg = { messageId: 'm-1', texto: 'oi' };
 
-  // sem WEBHOOK_SECRET: o token da instância é a autenticação
-  assert.equal((await post(`${base}/hooks/crm-x/token-errado`, msg)).status, 404);
-  assert.equal((await post(`${base}/hooks/nao-existe/${inst.webhookToken}`, msg)).status, 404);
+  // sem WEBHOOK_SECRET: o token da automação é a autenticação
+  assert.equal((await post(`${base}/hooks/recebe-msg/token-errado`, msg)).status, 404);
+  assert.equal((await post(`${base}/hooks/nao-existe/${st.webhookToken}`, msg)).status, 404);
   assert.equal((await post(url, 'lixo')).status, 400);
 
   const r1 = await post(url, msg);
@@ -283,32 +278,96 @@ test('rotas: /hooks autentica pelo token da instância, guarda ANTES de responde
   await wait(50);
   assert.deepEqual(vistos, ['m-1'], 'não processa duas vezes');
 
-  p.instances.setEnabled('crm-x', false);
+  p.settings.setEnabled('recebe-msg', false);
   const off = await post(url, { messageId: 'm-2', texto: 'oi' });
   assert.equal(off.status, 200);
-  assert.equal(((await off.json()) as { status: string }).status, 'ignored');
+  const offBody = (await off.json()) as { status: string; inboxId: number };
+  assert.equal(offBody.status, 'ignored');
   assert.equal(p.inbox.list({ status: 'ignored' }).length, 1, 'fica registrado que chegou');
+  assert.equal(p.inbox.get(offBody.inboxId)!.reason, 'Automação desligada');
   await wait(50);
   assert.deepEqual(vistos, ['m-1']);
-
-  // automação sem "inbound" não expõe /hooks
-  const so = defineAutomation({ id: 'so-cron', name: 'S', version: '1', async run() {} });
-  const p2 = await mk([so]);
-  const i2 = p2.instances.create({ id: 'a-b', automationId: 'so-cron', name: 'x', enabled: true });
-  const s2 = await serve(p2);
-  assert.equal((await post(`${s2.base}/hooks/a-b/${i2.webhookToken}`, {})).status, 404);
-  s2.close();
   close();
   await p.stop();
-  await p2.stop();
+});
+
+test('rotas: TODA automação tem webhook, mesmo sem declarar "triggers.inbound"; o corpo vira a entrada', async () => {
+  const vistos: unknown[] = [];
+  const so = defineAutomation({ id: 'so-cron', name: 'S', version: '1', input: z.object({ x: z.number() }), triggers: { schedule: true }, async run(ctx) { vistos.push(ctx.input); } });
+  const p = await mk([so]);
+  const { base, close } = await serve(p);
+  const url = `${base}/hooks/so-cron/${p.settings.ensure('so-cron').webhookToken}`;
+  const r = await post(url, { x: 7 });
+  assert.equal(r.status, 202);
+  const { inboxId } = (await r.json()) as { inboxId: number };
+  await until(() => p.inbox.get(inboxId)!.status === 'done');
+  assert.deepEqual(vistos, [{ x: 7 }]);
+  assert.equal(p.runs.list()[0]!.trigger, 'inbox');
+  close();
+  await p.stop();
+});
+
+test('rotas: token errado e automação inexistente respondem 404 IDÊNTICO (não revela o que existe)', async () => {
+  const p = await mk([msgAuto(async () => {})]);
+  const { base, close } = await serve(p);
+  const token = p.settings.ensure('recebe-msg').webhookToken;
+  const a = await post(`${base}/hooks/recebe-msg/${'0'.repeat(token.length)}`, { messageId: 'a', texto: 'x' });
+  const b = await post(`${base}/hooks/nao-existe/${token}`, { messageId: 'a', texto: 'x' });
+  assert.equal(a.status, 404);
+  assert.equal(b.status, 404);
+  assert.equal(await a.text(), await b.text());
+  assert.equal(p.inbox.count(), 0, 'nada foi gravado');
+  close();
+  await p.stop();
+});
+
+test('rotas: girar o token invalida o anterior', async () => {
+  const p = await mk([msgAuto(async () => {})]);
+  const { base, close } = await serve(p);
+  const antigo = p.settings.ensure('recebe-msg').webhookToken;
+  const novo = p.settings.rotateToken('recebe-msg').webhookToken;
+  assert.notEqual(antigo, novo);
+  assert.equal((await post(`${base}/hooks/recebe-msg/${antigo}`, { messageId: 'a', texto: 'x' })).status, 404);
+  assert.equal((await post(`${base}/hooks/recebe-msg/${novo}`, { messageId: 'a', texto: 'x' })).status, 202);
+  close();
+  await p.stop();
+});
+
+test('fila de entrada: "inbound.map" transforma o corpo; ValidationError do map falha sem retry', async () => {
+  const vistos: unknown[] = [];
+  const auto = defineAutomation({
+    id: 'mapeada', name: 'M', version: '1',
+    input: z.object({ prontuario: z.string() }),
+    triggers: {
+      inbound: {
+        maxAttempts: 3, retryDelayMs: 1,
+        map: (raw) => {
+          const b = raw as { tipo?: string };
+          if (!b.tipo) throw new ValidationError('tipo é obrigatório');
+          return { prontuario: b.tipo.toLowerCase() };
+        },
+      },
+    },
+    async run(ctx) { vistos.push(ctx.input.prontuario); },
+  });
+  const p = await mk([auto]);
+  const ok = p.inbox.enqueue({ automationId: 'mapeada', payload: { tipo: 'FEEGOW' } });
+  const bad = p.inbox.enqueue({ automationId: 'mapeada', payload: { outro: 1 } });
+  p.inboxWorker.tick();
+  await until(() => p.inbox.get(ok.id)!.status === 'done' && p.inbox.get(bad.id)!.status === 'failed');
+  assert.deepEqual(vistos, ['feegow']);
+  const row = p.inbox.get(bad.id)!;
+  assert.equal(row.attempts, 1, 'repetir não adianta');
+  assert.match(row.reason!, /Entrada inválida: tipo é obrigatório/);
+  assert.equal(p.runs.list({ status: 'failed' }).length, 1, 'fica uma execução "falhou" para investigar');
+  await p.stop();
 });
 
 test('boot: recuperação marca execuções penduradas como interrompidas e recoloca entradas na fila', async () => {
   const p = await mk([msgAuto(async () => {})]);
   p.runs.create({ id: 'pendurada', automationId: 'recebe-msg', trigger: 'inbox' });
   p.runs.setRunning('pendurada');
-  p.instances.create({ id: 'in-1', automationId: 'recebe-msg', name: 'in', enabled: true });
-  const e = p.inbox.enqueue({ instanceId: 'in-1', payload: { messageId: 'x', texto: 'x' } });
+  const e = p.inbox.enqueue({ automationId: 'recebe-msg', payload: { messageId: 'x', texto: 'x' } });
   p.inbox.claim(1); // ficou "processing" quando o processo caiu
   p.start();
   assert.equal(p.runs.get('pendurada')!.status, 'interrupted');

@@ -4,12 +4,12 @@ import { deriveKey, open, seal } from '../src/platform/crypto.js';
 import { DB, ftsQuery } from '../src/platform/db.js';
 import { MIGRATIONS } from '../src/platform/migrations.js';
 import { Redactor } from '../src/platform/redact.js';
-import { ConnectionsStore, InboxStore, InstancesStore, purgeOlderThan, RunsStore, StateStore } from '../src/platform/stores.js';
+import { ConnectionsStore, InboxStore, SettingsStore, purgeOlderThan, RunsStore, StateStore } from '../src/platform/stores.js';
 
 const KEY = deriveKey('uma-chave-mestra-de-teste-bem-longa-123');
 const mk = () => {
   const db = new DB(':memory:');
-  return { db, conns: new ConnectionsStore(db, KEY), inst: new InstancesStore(db), runs: new RunsStore(db), inbox: new InboxStore(db), state: new StateStore(db) };
+  return { db, conns: new ConnectionsStore(db, KEY), settings: new SettingsStore(db), runs: new RunsStore(db), inbox: new InboxStore(db), state: new StateStore(db) };
 };
 const DAY = 86_400_000;
 
@@ -45,7 +45,7 @@ test('ftsQuery: texto livre vira consulta segura', () => {
 });
 
 test('conexões: segredos criptografados no banco, list sem valores, merge no update, bloqueia apagar em uso', () => {
-  const { db, conns, inst } = mk();
+  const { db, conns, settings } = mk();
   conns.create({ id: 'feegow-x', system: 'feegow', name: 'Feegow Clínica X', secrets: { token: 'TOKEN-SECRETO-123' }, config: { baseUrl: 'https://f.test' } });
   const raw = db.get<{ secrets_enc: Uint8Array }>('SELECT secrets_enc FROM connections WHERE id = ?', 'feegow-x')!;
   assert.ok(!Buffer.from(raw.secrets_enc).toString('utf8').includes('TOKEN-SECRETO'), 'não pode estar em texto claro');
@@ -54,29 +54,35 @@ test('conexões: segredos criptografados no banco, list sem valores, merge no up
   assert.equal(conns.get('feegow-x')!.secrets.token, 'TOKEN-SECRETO-123');
   conns.update('feegow-x', { secrets: { extra: 'outro-segredo' } });
   assert.deepEqual(Object.keys(conns.get('feegow-x')!.secrets).sort(), ['extra', 'token']);
-  inst.create({ id: 'sync-x', automationId: 'a', name: 'Sync X', connections: { prontuario: 'feegow-x' } });
+  settings.update('a', { connections: { prontuario: 'feegow-x' } });
   assert.throws(() => conns.delete('feegow-x'), /em uso/);
-  inst.delete('sync-x');
+  settings.update('a', { connections: {} });
   conns.delete('feegow-x');
   assert.equal(conns.list().length, 0);
   assert.throws(() => new ConnectionsStore(db, null).create({ id: 'ab', system: 's', name: 'n', secrets: {} }), /APP_SECRET_KEY/);
   assert.throws(() => conns.create({ id: 'Id Inválido!', system: 's', name: 'n', secrets: {} }), /inválido/);
 });
 
-test('instâncias: criação, token de webhook único, update zera next_run_at', () => {
-  const { inst } = mk();
-  const a = inst.create({ id: 'inst-a', automationId: 'x', name: 'A', scope: 'clinica-a', scheduleCron: '0 6 * * *', enabled: true });
-  const b = inst.create({ id: 'inst-b', automationId: 'x', name: 'B' });
+test('configuração da automação: criada sob demanda (ligada), token único, update zera next_run_at', () => {
+  const { settings } = mk();
+  assert.equal(settings.get('x'), undefined);
+  const a = settings.ensure('x');
+  const b = settings.ensure('y');
+  assert.equal(settings.ensure('x').webhookToken, a.webhookToken, 'ensure é idempotente');
   assert.notEqual(a.webhookToken, b.webhookToken);
   assert.equal(a.webhookToken.length, 48);
-  assert.equal(b.enabled, false);
-  inst.setNextRun('inst-a', 123);
-  assert.equal(inst.get('inst-a')!.nextRunAt, 123);
-  inst.update('inst-a', { scheduleCron: '0 7 * * *' });
-  assert.equal(inst.get('inst-a')!.nextRunAt, null);
-  assert.deepEqual(inst.schedulable().map((i) => i.id), ['inst-a']);
+  assert.equal(b.enabled, true);
+  assert.deepEqual([b.config, b.connections, b.scheduleCron], [{}, {}, null]);
+  settings.update('x', { scheduleCron: '0 6 * * *' });
+  settings.setNextRun('x', 123);
+  assert.equal(settings.get('x')!.nextRunAt, 123);
+  settings.update('x', { scheduleCron: '0 7 * * *' });
+  assert.equal(settings.get('x')!.nextRunAt, null);
+  assert.deepEqual(settings.schedulable().map((i) => i.automationId), ['x']);
+  settings.setEnabled('x', false);
+  assert.deepEqual(settings.schedulable(), [], 'desligada não agenda');
   const t = a.webhookToken;
-  assert.notEqual(inst.rotateToken('inst-a').webhookToken, t);
+  assert.notEqual(settings.rotateToken('x').webhookToken, t);
 });
 
 test('execuções: eventos, itens e busca de texto por nome, telefone e acento', () => {
@@ -136,7 +142,7 @@ test('boot: execuções em andamento viram "interrompido" e a fila volta a "pend
   assert.equal(runs.get('r3')!.status, 'ok');
   assert.match(runs.events('r1')[0]!.message, /reiniciado/);
 
-  inbox.enqueue({ instanceId: 'i', idempotencyKey: 'k1', payload: { a: 1 } });
+  inbox.enqueue({ automationId: 'i', idempotencyKey: 'k1', payload: { a: 1 } });
   inbox.claim(10);
   assert.equal(inbox.recoverProcessing(), 1);
   assert.equal(inbox.list({ status: 'pending' }).length, 1);
@@ -144,14 +150,14 @@ test('boot: execuções em andamento viram "interrompido" e a fila volta a "pend
 
 test('inbox: idempotência, claim atômico, retry com atraso e ignorados', () => {
   const { inbox } = mk();
-  const a = inbox.enqueue({ instanceId: 'i', idempotencyKey: 'msg-1', payload: { t: 'oi' }, now: 1000 });
-  const dup = inbox.enqueue({ instanceId: 'i', idempotencyKey: 'msg-1', payload: { t: 'oi de novo' }, now: 1001 });
+  const a = inbox.enqueue({ automationId: 'i', idempotencyKey: 'msg-1', payload: { t: 'oi' }, now: 1000 });
+  const dup = inbox.enqueue({ automationId: 'i', idempotencyKey: 'msg-1', payload: { t: 'oi de novo' }, now: 1001 });
   assert.equal(a.duplicate, false);
   assert.equal(dup.duplicate, true);
   assert.equal(dup.id, a.id);
-  assert.equal(inbox.enqueue({ instanceId: 'outra', idempotencyKey: 'msg-1', payload: {} }).duplicate, false, 'chave é por instância');
-  assert.equal(inbox.enqueue({ instanceId: 'i', payload: 1 }).duplicate, false);
-  assert.equal(inbox.enqueue({ instanceId: 'i', payload: 1 }).duplicate, false, 'sem chave nunca deduplica');
+  assert.equal(inbox.enqueue({ automationId: 'outra', idempotencyKey: 'msg-1', payload: {} }).duplicate, false, 'chave é por automação');
+  assert.equal(inbox.enqueue({ automationId: 'i', payload: 1 }).duplicate, false);
+  assert.equal(inbox.enqueue({ automationId: 'i', payload: 1 }).duplicate, false, 'sem chave nunca deduplica');
 
   const claimed = inbox.claim(1, 2000);
   assert.equal(claimed.length, 1);
@@ -163,7 +169,7 @@ test('inbox: idempotência, claim atômico, retry com atraso e ignorados', () =>
   inbox.finish(a.id, { status: 'done', runId: 'run-9' });
   assert.equal(inbox.get(a.id)!.runId, 'run-9');
 
-  const ign = inbox.enqueue({ instanceId: 'i', payload: {}, status: 'ignored', reason: 'instância desligada' });
+  const ign = inbox.enqueue({ automationId: 'i', payload: {}, status: 'ignored', reason: 'automação desligada' });
   assert.equal(inbox.get(ign.id)!.status, 'ignored');
 });
 
@@ -191,7 +197,7 @@ test('retenção: apaga runs/eventos/itens/entrada antigos (e o índice de busca
     runs.finish(id, { status: 'ok', itemsOk: 1, itemsFailed: 0, itemsSkipped: 0, now: t });
     runs.addEvent({ runId: id, level: 'info', kind: 'log', message: `evento ${id} Conceição`, ts: t });
     runs.addItem({ runId: id, key: id, status: 'ok', label: `Paciente ${id}`, ts: t });
-    inbox.enqueue({ instanceId: 'i', idempotencyKey: id, payload: {}, status: 'done', now: t });
+    inbox.enqueue({ automationId: 'i', idempotencyKey: id, payload: {}, status: 'done', now: t });
   }
   runs.create({ id: 'rodando-velho', automationId: 'a', trigger: 'manual', now: old });
   runs.setRunning('rodando-velho', old);

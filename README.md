@@ -1,8 +1,8 @@
 # Plataforma de automações
 
-Servidor único que roda **várias automações independentes**, com agendamento, webhooks de entrada, credenciais criptografadas e
+Servidor único que roda **várias automações independentes**. **Toda automação já nasce com o seu webhook de entrada** (`POST /hooks/<automação>/<token>`), além de agendamento opcional, credenciais criptografadas e
 **logs pesquisáveis de 30 dias** (SQLite). Veja **[ARQUITETURA.md](ARQUITETURA.md)** para o desenho, o contrato de uma automação
-e como criar novas. Você acompanha tudo pela **interface web** (painel, execuções, busca nos logs, conexões, instâncias) e também pela CLI `ctl` — veja [DEPLOY.md](DEPLOY.md).
+e como criar novas. Você acompanha tudo pela **interface web** (painel, execuções, busca nos logs, conexões, automações e webhooks) e também pela CLI `ctl` — veja [DEPLOY.md](DEPLOY.md).
 
 Automações atuais: `sincronizar-pacientes` (abaixo) e `ping-http` (exemplo mínimo).
 
@@ -10,8 +10,23 @@ Automações atuais: `sincronizar-pacientes` (abaixo) e `ping-http` (exemplo mí
 
 Substitui os workflows do n8n (`Exporta Contatos Feegow/Amplimed → InfiniteCRM`, `Sincronização de contatos All4Clinic`).
 Busca os pacientes na API do prontuário da clínica e faz **upsert** no InfiniteCRM com a etiqueta **Paciente**.
-O Painel continua chamando as **mesmas URLs com o mesmo corpo**; além disso, a automação pode rodar por **instância**
-(agendamento + Conexões guardadas), sem o Painel.
+O Painel continua chamando as **mesmas URLs com o mesmo corpo**; além disso, qualquer serviço pode chamar o **webhook da própria automação**
+(`/hooks/sincronizar-pacientes/<token>`, a URL aparece no painel), e ela pode rodar por agendamento usando as Conexões guardadas.
+
+### Webhook de toda automação (sem "instâncias")
+
+Não existe mais o passo de "criar instância": cada automação tem **uma única configuração** (liga/desliga, opções, Conexões padrão,
+agendamento opcional) e **uma URL de webhook própria**, criada automaticamente.
+
+```bash
+curl -X POST https://<seu-dominio>/hooks/sincronizar-pacientes/<token> -H 'content-type: application/json' \
+  -d '{"prontuario_type":"feegow","conta_id":"clinica-x","api_token":"...","crm_api_token":"..."}'
+```
+
+- A URL (com o token) está na página da automação no painel, ou no terminal: `ctl automation:show --id=sincronizar-pacientes`. O token é a senha do webhook; `ctl automation:token` gera outro.
+- **Credenciais por clínica** vêm no corpo do webhook (como o Painel faz) ou, se faltarem, das **Conexões ligadas à automação**. Várias clínicas = vários chamadores para o mesmo webhook, cada um com o seu corpo.
+- Resposta `202` (gravado na fila de entrada antes de responder; falhou → tenta de novo). Automação desligada responde `200` e a entrada fica registrada como ignorada.
+- **Mudança de versão:** as URLs antigas `/hooks/<instância>/<token>` deixam de existir. O banco é migrado sozinho: a automação que tinha **exatamente uma** instância herda a configuração e o token; com várias, começa com o padrão (a tabela `instances` continua intacta no banco, só como legado, para você consultar).
 
 ```
 Painel ──POST──► webhook ──► adapter do prontuário ──► normaliza ──► descarta inválidos ──► deduplica ──► CRM (upsert + tag)

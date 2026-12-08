@@ -65,27 +65,27 @@ for (const d of [syncAutomation, pingAutomation, confirmacao, midia, longa]) reg
 
 rmSync('.demo', { recursive: true, force: true });
 const platform = await createPlatform({ dbPath: resolve('.demo/app.db'), secretKey: 'chave-da-demonstracao-nao-e-segredo-123', registry, log: createLogger({ app: 'demo' }) });
-const { runs, instances, connections, inbox, auth } = platform;
+const { runs, settings, connections, inbox, auth } = platform;
 await auth.createUser('demo', 'demo-senha-123');
 
-// ── conexões e instâncias ──
+// ── conexões e configuração das automações (uma por automação; as clínicas chegam pelo corpo do webhook) ──
 const clinicas = [
-  { id: 'dorta', nome: 'Clínica Dorta', sys: 'feegow', cron: '0 6 * * *' },
-  { id: 'aurora', nome: 'Clínica Aurora', sys: 'amplimed', cron: '30 5 * * *' },
-  { id: 'vida', nome: 'Clínica Vida', sys: 'all4clinic', cron: '0 7 * * *' },
-  { id: 'asa', nome: 'Asa Saúde', sys: 'asasaude', cron: '15 6 * * *' },
+  { id: 'dorta', nome: 'Clínica Dorta', sys: 'feegow' },
+  { id: 'aurora', nome: 'Clínica Aurora', sys: 'amplimed' },
+  { id: 'vida', nome: 'Clínica Vida', sys: 'all4clinic' },
+  { id: 'asa', nome: 'Asa Saúde', sys: 'asasaude' },
 ] as const;
 for (const c of clinicas) {
   connections.create({ id: `${c.sys}-${c.id}`, system: c.sys, name: `${c.sys} · ${c.nome}`, secrets: { token: `token-${c.id}-demonstracao` } });
   connections.create({ id: `crm-${c.id}`, system: 'infinitecrm', name: `InfiniteCRM · ${c.nome}`, secrets: { token: `crm-${c.id}-demonstracao` }, config: { baseUrl: 'https://api.crm.exemplo.test' } });
-  instances.create({ id: `sync-${c.id}`, automationId: 'sincronizar-pacientes', name: c.nome, scope: `clinica-${c.id}`, enabled: true, connections: { prontuario: `${c.sys}-${c.id}`, crm: `crm-${c.id}` }, scheduleCron: c.cron });
-  instances.setNextRun(`sync-${c.id}`, Date.now() + between(1, 20) * 3600_000);
-  instances.create({ id: `confirma-${c.id}`, automationId: 'confirmacao-consulta', name: c.nome, scope: `clinica-${c.id}`, enabled: c.id !== 'vida', scheduleCron: '*/30 8-18 * * 1-5' });
-  instances.setNextRun(`confirma-${c.id}`, Date.now() + between(5, 28) * 60_000);
 }
-instances.create({ id: 'midia-dorta', automationId: 'midia-prontuario', name: 'Clínica Dorta', scope: 'clinica-dorta', enabled: true });
-instances.create({ id: 'midia-aurora', automationId: 'midia-prontuario', name: 'Clínica Aurora', scope: 'clinica-aurora', enabled: false });
-instances.create({ id: 'ping-site', automationId: 'ping-http', name: 'Site institucional', config: { url: 'https://exemplo.test/saude' }, enabled: true, scheduleCron: '*/15 * * * *' });
+settings.update('sincronizar-pacientes', { connections: { prontuario: 'feegow-dorta', crm: 'crm-dorta' }, scheduleCron: '0 6 * * *' });
+settings.setNextRun('sincronizar-pacientes', Date.now() + between(1, 20) * 3600_000);
+settings.update('confirmacao-consulta', { scheduleCron: '*/30 8-18 * * 1-5' });
+settings.setNextRun('confirmacao-consulta', Date.now() + between(5, 28) * 60_000);
+settings.ensure('midia-prontuario');
+settings.update('ping-http', { config: { url: 'https://exemplo.test/saude' }, scheduleCron: '*/15 * * * *' });
+settings.setNextRun('ping-http', Date.now() + 9 * 60_000);
 
 // ── 30 dias de execuções ──
 const now = Date.now();
@@ -94,10 +94,10 @@ const ERROS_ITEM = ['HTTP 400 {"msg":"telefone inválido para o CRM"}', 'HTTP 40
 function seedSync(c: (typeof clinicas)[number], at: number, kind: 'ok' | 'partial' | 'failed' | 'ignored') {
   const id = crypto.randomUUID();
   const trig = rnd() < 0.15 ? 'webhook' : 'schedule';
-  runs.create({ id, automationId: 'sincronizar-pacientes', automationVersion: '2.0.0', instanceId: `sync-${c.id}`, scope: `clinica-${c.id}`, trigger: trig, input: trig === 'webhook' ? { prontuario: c.sys, conta_id: `conta-${c.id}`, api_token: '[censurado]', crm_api_token: '[censurado]' } : {}, now: at });
+  runs.create({ id, automationId: 'sincronizar-pacientes', automationVersion: '2.0.0', scope: `clinica-${c.id}`, trigger: trig, input: trig === 'webhook' ? { prontuario: c.sys, conta_id: `conta-${c.id}`, api_token: '[censurado]', crm_api_token: '[censurado]' } : {}, now: at });
   runs.setRunning(id, at + 800);
   const E = (ms: number, level: 'info' | 'warn' | 'error', kind: 'log' | 'step' | 'http' | 'system', message: string, data?: unknown, step?: string) => runs.addEvent({ runId: id, ts: at + ms, level, kind, message, data, step });
-  E(800, 'info', 'system', `Execução iniciada (gatilho: ${trig}, instância: sync-${c.id})`);
+  E(800, 'info', 'system', `Execução iniciada (gatilho: ${trig})`);
   E(900, 'info', 'step', '▶ Buscar pacientes no prontuário');
   const total = between(180, 2600);
   if (kind === 'failed' && rnd() < 0.5) {
@@ -139,7 +139,7 @@ for (let d = 29; d >= 0; d--) {
     if (at > now - 600_000) continue;
     if (kind === 'ignored') {
       const id = crypto.randomUUID();
-      runs.create({ id, automationId: 'sincronizar-pacientes', automationVersion: '2.0.0', instanceId: `sync-${c.id}`, scope: `clinica-${c.id}`, trigger: 'schedule', status: 'ignored', now: at });
+      runs.create({ id, automationId: 'sincronizar-pacientes', automationVersion: '2.0.0', scope: `clinica-${c.id}`, trigger: 'schedule', status: 'ignored', now: at });
       runs.addEvent({ runId: id, ts: at, level: 'warn', kind: 'system', message: 'Disparo agendado pulado: a execução anterior ainda está em andamento' });
       runs.finish(id, { status: 'ignored', summary: { motivo: 'execução anterior em andamento' }, itemsOk: 0, itemsFailed: 0, itemsSkipped: 0, now: at });
     } else seedSync(c, at, kind);
@@ -152,7 +152,7 @@ for (let d = 29; d >= 0; d--) {
       const id = crypto.randomUUID();
       const bad = rnd() < 0.07;
       const n = between(4, 30);
-      runs.create({ id, automationId: 'confirmacao-consulta', automationVersion: '1.3.0', instanceId: `confirma-${c.id}`, scope: `clinica-${c.id}`, trigger: 'schedule', now: at });
+      runs.create({ id, automationId: 'confirmacao-consulta', automationVersion: '1.3.0', scope: `clinica-${c.id}`, trigger: 'schedule', now: at });
       runs.setRunning(id, at + 500);
       runs.addEvent({ runId: id, ts: at + 600, level: bad ? 'error' : 'info', kind: 'log', message: bad ? 'Falha ao enviar mensagens: CRM recusou o token' : `${n} consultas encontradas para confirmar` });
       runs.finish(id, { status: bad ? 'failed' : 'ok', error: bad ? 'CRM recusou o token' : undefined, summary: { consultas: n }, itemsOk: bad ? 0 : n, itemsFailed: 0, itemsSkipped: 0, now: at + 4000 });
@@ -165,11 +165,11 @@ for (let d = 29; d >= 0; d--) {
     const id = crypto.randomUUID();
     const r = rnd();
     const st = r < 0.55 ? 'ignored' : r < 0.93 ? 'ok' : 'failed';
-    runs.create({ id, automationId: 'midia-prontuario', automationVersion: '0.9.2', instanceId: 'midia-dorta', scope: 'clinica-dorta', trigger: 'inbox', now: at });
+    runs.create({ id, automationId: 'midia-prontuario', automationVersion: '0.9.2', scope: 'clinica-dorta', trigger: 'inbox', now: at });
     runs.setRunning(id, at + 100);
     runs.addEvent({ runId: id, ts: at + 150, level: st === 'failed' ? 'error' : 'info', kind: 'log', message: st === 'ignored' ? 'Contato não é paciente: nada a fazer' : st === 'ok' ? 'Imagem anexada ao prontuário' : 'Prontuário recusou o arquivo: HTTP 413 arquivo grande demais' });
     runs.finish(id, { status: st, error: st === 'failed' ? 'Prontuário recusou o arquivo: HTTP 413 arquivo grande demais' : undefined, summary: st === 'ignored' ? { motivo: 'não é paciente' } : {}, itemsOk: st === 'ok' ? 1 : 0, itemsFailed: st === 'failed' ? 1 : 0, itemsSkipped: 0, now: at + 900 });
-    inbox.enqueue({ instanceId: 'midia-dorta', idempotencyKey: `msg-${d}-${k}`, payload: { messageId: `msg-${d}-${k}`, de: fone(), tipo: pick(['image', 'audio', 'text', 'document']) }, status: st === 'failed' ? 'failed' : st === 'ignored' ? 'ignored' : 'done', reason: st === 'failed' ? 'Falhou após 3 tentativa(s): HTTP 413' : st === 'ignored' ? 'não é paciente' : undefined, now: at });
+    inbox.enqueue({ automationId: 'midia-prontuario', idempotencyKey: `msg-${d}-${k}`, payload: { messageId: `msg-${d}-${k}`, de: fone(), tipo: pick(['image', 'audio', 'text', 'document']) }, status: st === 'failed' ? 'failed' : st === 'ignored' ? 'ignored' : 'done', reason: st === 'failed' ? 'Falhou após 3 tentativa(s): HTTP 413' : st === 'ignored' ? 'não é paciente' : undefined, now: at });
   }
 }
 // ping a cada 15 min nas últimas horas (alguns erros)
@@ -177,14 +177,14 @@ for (let k = 1; k <= 14; k++) {
   const at = now - k * 15 * 60_000;
   const id = crypto.randomUUID();
   const bad = k === 5;
-  runs.create({ id, automationId: 'ping-http', automationVersion: '1.0.0', instanceId: 'ping-site', trigger: 'schedule', now: at });
+  runs.create({ id, automationId: 'ping-http', automationVersion: '1.0.0', trigger: 'schedule', now: at });
   runs.setRunning(id, at + 50);
   runs.addEvent({ runId: id, ts: at + 90, level: bad ? 'error' : 'info', kind: 'http', message: `GET exemplo.test/saude → ${bad ? 503 : 200} (${between(30, 90)}ms)`, data: { status: bad ? 503 : 200 } });
   runs.addItem({ runId: id, ts: at + 100, key: 'https://exemplo.test/saude', status: bad ? 'failed' : 'ok', label: 'https://exemplo.test/saude', detail: `status ${bad ? 503 : 200}`, error: bad ? 'esperado 200' : undefined });
   runs.finish(id, { status: bad ? 'partial' : 'ok', summary: { url: 'https://exemplo.test/saude', status: bad ? 503 : 200 }, itemsOk: bad ? 0 : 1, itemsFailed: bad ? 1 : 0, itemsSkipped: 0, now: at + 120 });
 }
 // webhooks pendentes/ignorados recentes
-inbox.enqueue({ instanceId: 'midia-aurora', idempotencyKey: 'agora-1', payload: { messageId: 'agora-1', de: fone(), tipo: 'image' }, status: 'ignored', reason: 'Instância desligada' });
+inbox.enqueue({ automationId: 'midia-prontuario', idempotencyKey: 'agora-1', payload: { messageId: 'agora-1', de: fone(), tipo: 'image' }, status: 'ignored', reason: 'Automação desligada' });
 
 // uma execução REAL, longa, para ver o andamento ao vivo
 platform.engine.start({ automationId: 'sincronizacao-longa-demo', trigger: 'manual' });
