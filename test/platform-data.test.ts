@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { deriveKey, open, seal } from '../src/platform/crypto.js';
 import { DB, ftsQuery } from '../src/platform/db.js';
+import { MIGRATIONS } from '../src/platform/migrations.js';
 import { Redactor } from '../src/platform/redact.js';
 import { ConnectionsStore, InboxStore, InstancesStore, purgeOlderThan, RunsStore, StateStore } from '../src/platform/stores.js';
 
@@ -217,7 +218,7 @@ test('banco em arquivo: reabre com os dados e não reaplica migrações', async 
     a.close();
     const b = new DB(join(dir, 'sub', 'app.db'));
     assert.ok(new RunsStore(b).get('persistido'));
-    assert.equal(Number((b.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), 1);
+    assert.equal(Number((b.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version), MIGRATIONS.length);
     b.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

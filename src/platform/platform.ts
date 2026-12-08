@@ -4,6 +4,7 @@ import { config } from '../config.js';
 import { RetryingHttpClient, type AttemptInfo } from '../http.js';
 import { createLogger } from '../logger.js';
 import type { HttpClient, Logger } from '../types.js';
+import { AuthService } from './auth.js';
 import { deriveKey } from './crypto.js';
 import { DB } from './db.js';
 import { Engine } from './engine.js';
@@ -35,6 +36,7 @@ export interface Platform {
   connections: ConnectionsStore;
   state: StateStore;
   inbox: InboxStore;
+  auth: AuthService;
   registry: Registry;
   engine: Engine;
   scheduler: Scheduler;
@@ -56,6 +58,7 @@ export async function createPlatform(o: PlatformOptions = {}): Promise<Platform>
   const connections = new ConnectionsStore(db, secret ? deriveKey(secret) : null);
   const state = new StateStore(db);
   const inbox = new InboxStore(db);
+  const auth = new AuthService(db);
 
   const registry = o.registry ?? new Registry();
   if (!o.registry) {
@@ -72,7 +75,7 @@ export async function createPlatform(o: PlatformOptions = {}): Promise<Platform>
   let firstPurge: NodeJS.Timeout | undefined;
 
   const platform: Platform = {
-    db, runs, instances, connections, state, inbox, registry, engine, scheduler, inboxWorker, retentionDays,
+    db, runs, instances, connections, state, inbox, auth, registry, engine, scheduler, inboxWorker, retentionDays,
     purge: (now) => purgeOlderThan(db, runs, inbox, retentionDays, now),
     start() {
       const interrupted = runs.markInterrupted();
@@ -84,6 +87,7 @@ export async function createPlatform(o: PlatformOptions = {}): Promise<Platform>
       const purge = () => {
         try {
           const r = platform.purge();
+          auth.purgeExpired();
           log.info('Limpeza de logs antigos', { diasDeRetencao: retentionDays, apagados: r });
         } catch (e) {
           log.error('Falha na limpeza de logs', { erro: e instanceof Error ? e.message : String(e) });

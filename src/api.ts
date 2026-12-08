@@ -1,0 +1,462 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { z } from 'zod';
+import { config } from './config.js';
+import { slugify, uniqueId, validateInstanceInput } from './platform/admin.js';
+import { LoginLimiter, type Session } from './platform/auth.js';
+import { ValidationError, type AutomationDef } from './platform/automation.js';
+import { ConflictError } from './platform/engine.js';
+import type { Platform } from './platform/platform.js';
+import type { EventLevel, Instance, ItemRow, ItemStatus, RunFilter, RunRow, RunStatus, TriggerType } from './platform/stores.js';
+import { clientIp, HttpFail, isHttps, parseCookies, readJson, safeEqual, send } from './server-util.js';
+
+const COOKIE = 'sid';
+const COOKIE_MAX_AGE = 7 * 86400;
+const RUN_STATUSES: RunStatus[] = ['queued', 'running', 'ok', 'partial', 'ignored', 'failed', 'cancelled', 'interrupted'];
+const TRIGGERS: TriggerType[] = ['webhook', 'schedule', 'manual', 'inbox', 'api'];
+
+export interface ApiDeps {
+  platform: Platform;
+  limiter: LoginLimiter;
+}
+
+type Body = Record<string, unknown>;
+const obj = (v: unknown, what = 'Corpo'): Body => {
+  if (v && typeof v === 'object' && !Array.isArray(v)) return v as Body;
+  throw new HttpFail(400, `${what} precisa ser um objeto JSON`);
+};
+const str = (v: unknown, name: string, { required = false, max = 200 } = {}): string | undefined => {
+  if (v === undefined || v === null || v === '') {
+    if (required) throw new HttpFail(400, `${name} é obrigatório`);
+    return undefined;
+  }
+  if (typeof v !== 'string') throw new HttpFail(400, `${name} precisa ser texto`);
+  if (v.length > max) throw new HttpFail(400, `${name} é longo demais`);
+  return v.trim();
+};
+
+/** Fuso → deslocamento em segundos em relação ao UTC (para agrupar por dia). */
+export function tzOffsetSeconds(tz: string, at = Date.now()): number {
+  const f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const p = Object.fromEntries(f.formatToParts(new Date(at)).map((x) => [x.type, x.value]));
+  const sec = Math.floor(at / 1000) * 1000;
+  return Math.round((Date.UTC(+p.year!, +p.month! - 1, +p.day!, +p.hour!, +p.minute!, +p.second!) - sec) / 1000);
+}
+
+/** Agrupa mensagens de erro parecidas (ids e números longos viram "<n>"). */
+export function normalizeError(msg: string): string {
+  return msg
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<id>')
+    .replace(/\d{4,}/g, '<n>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
+const csvCell = (v: unknown): string => {
+  let s = v === null || v === undefined ? '' : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`; // evita "injeção de fórmula" ao abrir no Excel
+  return /[",\n\r;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+function schemaOf(schema: z.ZodType | undefined, secrets: string[] = []): unknown {
+  if (!schema) return null;
+  try {
+    const js = z.toJSONSchema(schema, { unrepresentable: 'any', io: 'input' }) as Record<string, unknown> & { properties?: Record<string, Record<string, unknown>> };
+    delete js.$schema;
+    for (const k of secrets) if (js.properties?.[k]) js.properties[k]['x-secret'] = true;
+    return js;
+  } catch {
+    return null;
+  }
+}
+
+export async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL, deps: ApiDeps): Promise<void> {
+  const { platform, limiter } = deps;
+  const { auth, runs, instances, connections, registry, engine, inbox } = platform;
+  const path = url.pathname.replace(/\/+$/, '');
+  const method = req.method ?? 'GET';
+  const q = url.searchParams;
+  const num = (name: string, def: number, min = 0, max = 100_000) => {
+    const v = q.get(name);
+    if (v === null || v === '') return def;
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new HttpFail(400, `${name} inválido`);
+    return Math.min(Math.max(Math.trunc(n), min), max);
+  };
+  const optNum = (name: string) => (q.get(name) ? num(name, 0, 0, Number.MAX_SAFE_INTEGER) : undefined); // datas em ms passam de 100 mil
+
+  // ───────── públicas ─────────
+  if (method === 'GET' && path === '/api/status') return send(res, 200, { hasUsers: auth.hasUsers() });
+
+  if (method === 'POST' && path === '/api/login') {
+    const b = obj(await readJson(req, 10_000));
+    const username = str(b.username, 'Usuário', { required: true, max: 64 })!;
+    const password = typeof b.password === 'string' ? b.password : '';
+    if (!password) throw new HttpFail(400, 'Senha é obrigatória');
+    const ip = clientIp(req);
+    const wait = limiter.retryAfter(ip, username);
+    if (wait > 0) throw new HttpFail(429, `Muitas tentativas. Tente de novo em ${Math.ceil(wait / 60)} min.`, { retryAfter: wait });
+    if (!auth.hasUsers()) throw new HttpFail(409, 'Nenhum usuário cadastrado. Crie o primeiro na VPS: ctl user:add --username=seu-usuario', { setup: true });
+    const user = await auth.verifyLogin(username, password);
+    if (!user) {
+      limiter.fail(ip, username);
+      throw new HttpFail(401, 'Usuário ou senha inválidos');
+    }
+    limiter.success(ip, username);
+    const s = auth.createSession(user.id, { ip, userAgent: String(req.headers['user-agent'] ?? '') });
+    return send(res, 200, { user: { id: user.id, username: user.username }, csrf: s.csrf }, { 'set-cookie': `${COOKIE}=${s.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE}${isHttps(req) ? '; Secure' : ''}` });
+  }
+
+  // ───────── autenticação ─────────
+  const token = parseCookies(req.headers.cookie)[COOKIE];
+  const session: Session | null = auth.getSession(token);
+  if (!session) throw new HttpFail(401, 'Sessão expirada ou ausente');
+  if (method !== 'GET' && method !== 'HEAD') {
+    const origin = req.headers.origin;
+    if (origin && new URL(origin).host !== req.headers.host) throw new HttpFail(403, 'Origem não permitida');
+    if (!safeEqual(String(req.headers['x-csrf-token'] ?? ''), session.csrf)) throw new HttpFail(403, 'Token CSRF inválido');
+  }
+  const user = session.user;
+
+  const instanceName = new Map<string, string>();
+  const nameOfInstance = (id: string | null) => {
+    if (!id) return null;
+    if (!instanceName.has(id)) instanceName.set(id, instances.get(id)?.name ?? id);
+    return instanceName.get(id)!;
+  };
+  const summary = (r: RunRow) => ({
+    id: r.id,
+    automationId: r.automationId,
+    automationName: registry.get(r.automationId)?.name ?? r.automationId,
+    instanceId: r.instanceId,
+    instanceName: nameOfInstance(r.instanceId),
+    scope: r.scope,
+    trigger: r.trigger,
+    status: r.status,
+    createdAt: r.createdAt,
+    startedAt: r.startedAt,
+    finishedAt: r.finishedAt,
+    durationMs: r.startedAt && r.finishedAt ? r.finishedAt - r.startedAt : null,
+    itemsOk: r.itemsOk,
+    itemsFailed: r.itemsFailed,
+    itemsSkipped: r.itemsSkipped,
+    error: r.error,
+    progress: r.progress,
+  });
+  const instanceView = (i: Instance) => {
+    const def = registry.get(i.automationId);
+    const last = runs.lastRun({ instanceId: i.id });
+    return {
+      id: i.id,
+      automationId: i.automationId,
+      automationName: def?.name ?? i.automationId,
+      name: i.name,
+      scope: i.scope,
+      enabled: i.enabled,
+      config: i.config,
+      connections: i.connections,
+      scheduleCron: i.scheduleCron,
+      scheduleTz: i.scheduleTz,
+      nextRunAt: i.enabled && i.scheduleCron ? i.nextRunAt : null,
+      createdAt: i.createdAt,
+      updatedAt: i.updatedAt,
+      lastRun: last ? summary(last) : null,
+      inbound: !!def?.triggers?.inbound,
+      webhookPath: def?.triggers?.inbound ? `/hooks/${i.id}/${i.webhookToken}` : null,
+    };
+  };
+  const mustRun = (id: string): RunRow => runs.get(id) ?? (() => { throw new HttpFail(404, 'Execução não encontrada'); })();
+  const mustInstance = (id: string): Instance => instances.get(id) ?? (() => { throw new HttpFail(404, 'Instância não encontrada'); })();
+  const mustDef = (id: string): AutomationDef => registry.get(id) ?? (() => { throw new HttpFail(400, `Automação "${id}" não existe`); })();
+  const guard = <T>(fn: () => T): T => {
+    try {
+      return fn();
+    } catch (e) {
+      if (e instanceof ValidationError) throw new HttpFail(400, e.message);
+      throw e;
+    }
+  };
+
+  // ───────── sessão ─────────
+  if (method === 'GET' && path === '/api/me') return send(res, 200, { user: { id: user.id, username: user.username }, csrf: session.csrf, timezone: config.appTimezone, retentionDays: platform.retentionDays });
+  if (method === 'POST' && path === '/api/logout') {
+    auth.destroySession(token);
+    return send(res, 200, { ok: true }, { 'set-cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` });
+  }
+  if (method === 'POST' && path === '/api/me/password') {
+    const b = obj(await readJson(req, 10_000));
+    const ok = typeof b.current === 'string' && (await auth.verifyLogin(user.username, b.current));
+    if (!ok) throw new HttpFail(400, 'Senha atual incorreta');
+    try {
+      await auth.setPassword(user.id, String(b.next ?? ''));
+    } catch (e) {
+      throw new HttpFail(400, e instanceof Error ? e.message : 'Senha inválida');
+    }
+    const s = auth.createSession(user.id, { ip: clientIp(req), userAgent: String(req.headers['user-agent'] ?? '') }); // a troca derruba as outras sessões
+    return send(res, 200, { ok: true, csrf: s.csrf }, { 'set-cookie': `${COOKIE}=${s.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE}${isHttps(req) ? '; Secure' : ''}` });
+  }
+
+  // ───────── painel ─────────
+  if (method === 'GET' && path === '/api/overview') {
+    const now = Date.now();
+    const DAY = 86_400_000;
+    const totals = { '24h': runs.statusCounts(now - DAY), '7d': runs.statusCounts(now - 7 * DAY), '30d': runs.statusCounts(now - 30 * DAY) };
+    const off = tzOffsetSeconds(config.appTimezone, now);
+    const dayOf = (t: number) => new Date(t + off * 1000).toISOString().slice(0, 10);
+    const daily = Array.from({ length: 30 }, (_, i) => ({ day: dayOf(now - (29 - i) * DAY), ok: 0, partial: 0, failed: 0, other: 0 }));
+    for (const r of runs.dailyCounts(now - 30 * DAY, off)) {
+      const d = daily.find((x) => x.day === r.day);
+      if (!d) continue;
+      if (r.status === 'ok' || r.status === 'partial' || r.status === 'failed') d[r.status] += r.n;
+      else if (r.status !== 'ignored') d.other += r.n;
+    }
+    const automations = registry.list().map((def) => {
+      const last = runs.lastRun({ automationId: def.id });
+      const c7 = runs.statusCounts(now - 7 * DAY, def.id);
+      const decided = (c7.ok ?? 0) + (c7.partial ?? 0) + (c7.failed ?? 0);
+      const insts = instances.list({ automationId: def.id });
+      const next = insts.filter((i) => i.enabled && i.scheduleCron && i.nextRunAt).map((i) => i.nextRunAt!);
+      return {
+        id: def.id,
+        name: def.name,
+        lastRun: last ? summary(last) : null,
+        successRate7d: decided ? (c7.ok ?? 0) / decided : null,
+        runs7d: decided,
+        instances: { total: insts.length, enabled: insts.filter((i) => i.enabled).length },
+        nextRunAt: next.length ? Math.min(...next) : null,
+      };
+    });
+    return send(res, 200, {
+      now,
+      totals,
+      daily,
+      running: runs.list({ status: ['running', 'queued'], limit: 20 }).map(summary),
+      attention: runs.list({ status: ['failed', 'partial', 'interrupted'], since: now - DAY, limit: 8 }).map(summary),
+      automations,
+      inbox: inbox.counts(now - DAY),
+    });
+  }
+
+  // ───────── automações ─────────
+  if (method === 'GET' && path === '/api/automations') {
+    return send(res, 200, {
+      items: registry.list().map((d) => ({
+        id: d.id,
+        name: d.name,
+        description: d.description ?? null,
+        version: d.version,
+        inputSchema: schemaOf(d.input, d.secretInputs),
+        configSchema: schemaOf(d.config),
+        connections: d.connections ?? {},
+        triggers: { schedule: !!d.triggers?.schedule, inbound: !!d.triggers?.inbound, webhooks: (d.triggers?.webhooks ?? []).map((w) => w.path) },
+        instances: instances.list({ automationId: d.id }).length,
+        lastRun: (() => { const r = runs.lastRun({ automationId: d.id }); return r ? summary(r) : null; })(),
+      })),
+    });
+  }
+
+  // ───────── instâncias ─────────
+  if (path === '/api/instances') {
+    if (method === 'GET') return send(res, 200, { items: instances.list({ automationId: q.get('automation') ?? undefined }).map(instanceView) });
+    if (method === 'POST') {
+      const b = obj(await readJson(req));
+      const def = mustDef(str(b.automationId, 'automationId', { required: true })!);
+      const name = str(b.name, 'Nome', { required: true, max: 120 })!;
+      const id = str(b.id, 'id', { max: 63 }) ?? uniqueId(slugify(name), (x) => !!instances.get(x));
+      if (instances.get(id)) throw new HttpFail(409, `Já existe uma instância com o id "${id}"`);
+      const cfg = b.config === undefined ? {} : obj(b.config, 'config');
+      const conns = b.connections === undefined ? {} : (obj(b.connections, 'connections') as Record<string, string>);
+      const cron = str(b.scheduleCron, 'scheduleCron');
+      const tz = str(b.scheduleTz, 'scheduleTz') ?? config.appTimezone;
+      guard(() => validateInstanceInput(platform, def, { config: cfg, connections: conns, scheduleCron: cron, scheduleTz: tz }));
+      try {
+        const inst = instances.create({ id, automationId: def.id, name, scope: str(b.scope, 'scope', { max: 80 }), config: cfg, connections: conns, scheduleCron: cron, scheduleTz: tz, enabled: b.enabled === true });
+        return send(res, 201, instanceView(inst));
+      } catch (e) {
+        throw new HttpFail(400, e instanceof Error ? e.message : 'Instância inválida');
+      }
+    }
+  }
+  const im = /^\/api\/instances\/([^/]+)(?:\/(enable|disable|rotate-token|run))?$/.exec(path);
+  if (im) {
+    const id = decodeURIComponent(im[1]!);
+    const action = im[2];
+    const inst = mustInstance(id);
+    const def = mustDef(inst.automationId);
+    if (!action && method === 'GET') return send(res, 200, instanceView(inst));
+    if (!action && method === 'PATCH') {
+      const b = obj(await readJson(req));
+      const patch: Parameters<typeof instances.update>[1] = {};
+      if (b.name !== undefined) patch.name = str(b.name, 'Nome', { required: true, max: 120 })!;
+      if (b.scope !== undefined) patch.scope = str(b.scope, 'scope', { max: 80 }) ?? null;
+      if (b.config !== undefined) patch.config = obj(b.config, 'config');
+      if (b.connections !== undefined) patch.connections = obj(b.connections, 'connections') as Record<string, string>;
+      if (b.scheduleTz !== undefined) patch.scheduleTz = str(b.scheduleTz, 'scheduleTz', { required: true })!;
+      if (b.scheduleCron !== undefined) patch.scheduleCron = str(b.scheduleCron, 'scheduleCron') ?? null;
+      if (b.enabled !== undefined) patch.enabled = b.enabled === true;
+      const merged = { config: patch.config ?? inst.config, connections: patch.connections ?? inst.connections, scheduleCron: patch.scheduleCron === undefined ? inst.scheduleCron : patch.scheduleCron, scheduleTz: patch.scheduleTz ?? inst.scheduleTz };
+      guard(() => validateInstanceInput(platform, def, merged));
+      return send(res, 200, instanceView(instances.update(id, patch)));
+    }
+    if (!action && method === 'DELETE') {
+      instances.delete(id);
+      return send(res, 200, { ok: true });
+    }
+    if ((action === 'enable' || action === 'disable') && method === 'POST') return send(res, 200, instanceView(instances.setEnabled(id, action === 'enable')));
+    if (action === 'rotate-token' && method === 'POST') return send(res, 200, instanceView(instances.rotateToken(id)));
+    if (action === 'run' && method === 'POST') {
+      const b = obj(await readJson(req));
+      try {
+        const { run } = engine.start({ automationId: inst.automationId, instanceId: id, trigger: 'manual', input: b.input === undefined ? {} : obj(b.input, 'input') });
+        return send(res, 202, { runId: run.id });
+      } catch (e) {
+        if (e instanceof ConflictError) throw new HttpFail(409, 'Já existe uma execução em andamento desta instância', { runId: e.runId });
+        if (e instanceof ValidationError) throw new HttpFail(400, e.message);
+        throw e;
+      }
+    }
+  }
+
+  // ───────── conexões ─────────
+  if (path === '/api/connections') {
+    if (method === 'GET') return send(res, 200, { items: connections.list().map((c) => ({ ...c, usedBy: connections.usedBy(c.id) })), keyConfigured: connections.hasKey });
+    if (method === 'POST') {
+      const b = obj(await readJson(req));
+      const name = str(b.name, 'Nome', { required: true, max: 120 })!;
+      const system = str(b.system, 'Sistema', { required: true, max: 40 })!.toLowerCase();
+      const id = str(b.id, 'id', { max: 63 }) ?? uniqueId(slugify(`${system}-${name}`), (x) => !!connections.getPublic(x));
+      const secrets = cleanSecrets(b.secrets);
+      if (!Object.keys(secrets).length) throw new HttpFail(400, 'Informe ao menos um segredo (ex.: token)');
+      try {
+        return send(res, 201, connections.create({ id, system, name, secrets, config: b.config === undefined ? {} : obj(b.config, 'config') }));
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'Conexão inválida';
+        throw new HttpFail(/APP_SECRET_KEY/.test(msg) ? 503 : /UNIQUE|constraint/i.test(msg) ? 409 : 400, /UNIQUE|constraint/i.test(msg) ? `Já existe uma conexão com o id "${id}"` : msg);
+      }
+    }
+  }
+  const cm = /^\/api\/connections\/([^/]+)$/.exec(path);
+  if (cm) {
+    const id = decodeURIComponent(cm[1]!);
+    if (!connections.getPublic(id)) throw new HttpFail(404, 'Conexão não encontrada');
+    if (method === 'PATCH') {
+      const b = obj(await readJson(req));
+      const secrets = b.secrets === undefined ? undefined : cleanSecrets(b.secrets);
+      return send(res, 200, connections.update(id, { name: b.name === undefined ? undefined : str(b.name, 'Nome', { required: true, max: 120 }), secrets, config: b.config === undefined ? undefined : obj(b.config, 'config') }));
+    }
+    if (method === 'DELETE') {
+      try {
+        connections.delete(id);
+        return send(res, 200, { ok: true });
+      } catch (e) {
+        throw new HttpFail(409, e instanceof Error ? e.message : 'Conexão em uso');
+      }
+    }
+  }
+
+  // ───────── execuções ─────────
+  if (method === 'GET' && path === '/api/runs') {
+    const statuses = (q.get('status') ?? '').split(',').filter(Boolean) as RunStatus[];
+    if (statuses.some((s) => !RUN_STATUSES.includes(s))) throw new HttpFail(400, 'status inválido');
+    const trigger = (q.get('trigger') ?? undefined) as TriggerType | undefined;
+    if (trigger && !TRIGGERS.includes(trigger)) throw new HttpFail(400, 'trigger inválido');
+    const filter: RunFilter = {
+      automationId: q.get('automation') ?? undefined,
+      instanceId: q.get('instance') ?? undefined,
+      scope: q.get('scope') ?? undefined,
+      status: statuses.length ? statuses : undefined,
+      trigger,
+      since: optNum('since'),
+      until: optNum('until'),
+      hideIgnored: q.get('hideIgnored') === '1',
+    };
+    const limit = num('limit', 50, 1, 200);
+    const offset = num('offset', 0);
+    return send(res, 200, { items: runs.list({ ...filter, limit, offset }).map(summary), total: runs.count(filter), limit, offset });
+  }
+  const rm = /^\/api\/runs\/([^/]+)(?:\/(events|items|items\.csv|errors|cancel))?$/.exec(path);
+  if (rm) {
+    const run = mustRun(decodeURIComponent(rm[1]!));
+    const sub = rm[2];
+    if (!sub && method === 'GET') {
+      const def = registry.get(run.automationId);
+      return send(res, 200, { ...summary(run), automationVersion: run.automationVersion, input: run.input, result: run.summary, parentRunId: run.parentRunId, eventCounts: runs.eventCounts(run.id), inbound: !!def?.triggers?.inbound, live: engine.isRunning(run.id) });
+    }
+    if (sub === 'events' && method === 'GET') {
+      const level = (q.get('level') ?? undefined) as EventLevel | undefined;
+      const items = runs.events(run.id, { afterId: num('after', 0), limit: num('limit', 1000, 1, 5000), level, kind: (q.get('kind') ?? undefined) as 'http' | undefined, q: q.get('q') ?? undefined });
+      return send(res, 200, { items, lastId: items.length ? items[items.length - 1]!.id : num('after', 0) });
+    }
+    if (sub === 'items' && method === 'GET') {
+      const status = (q.get('status') ?? undefined) as ItemStatus | undefined;
+      const items = runs.items(run.id, { status, afterId: num('after', 0), limit: num('limit', 500, 1, 5000), q: q.get('q') ?? undefined });
+      return send(res, 200, { items, lastId: items.length ? items[items.length - 1]!.id : num('after', 0) });
+    }
+    if (sub === 'items.csv' && method === 'GET') {
+      const status = (q.get('status') ?? undefined) as ItemStatus | undefined;
+      const rows: ItemRow[] = runs.items(run.id, { status, limit: 20000 });
+      const csv = '﻿chave;status;nome;detalhe;erro;quando\r\n' + rows.map((r) => [r.key, r.status, r.label, r.detail, r.error, new Date(r.ts).toISOString()].map(csvCell).join(';')).join('\r\n');
+      res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="execucao-${run.id.slice(0, 8)}${status ? '-' + status : ''}.csv"`, 'cache-control': 'no-store' });
+      return void res.end(csv);
+    }
+    if (sub === 'errors' && method === 'GET') {
+      type Group = { source: 'item' | 'event'; message: string; count: number; samples: Array<{ key?: string; label?: string | null; eventId?: number }>; firstAt: number; lastAt: number };
+      const groups = new Map<string, Group>();
+      const add = (source: Group['source'], raw: string, sample: Group['samples'][number], ts: number) => {
+        const message = normalizeError(raw);
+        const k = `${source}|${message}`;
+        const g = groups.get(k) ?? { source, message, count: 0, samples: [], firstAt: ts, lastAt: ts };
+        g.count++;
+        g.firstAt = Math.min(g.firstAt, ts);
+        g.lastAt = Math.max(g.lastAt, ts);
+        if (g.samples.length < 5) g.samples.push(sample);
+        groups.set(k, g);
+      };
+      for (const i of runs.items(run.id, { status: 'failed', limit: 20000 })) add('item', i.error ?? '(sem mensagem)', { key: i.key, label: i.label }, i.ts);
+      for (const e of runs.events(run.id, { level: 'error', limit: 2000 })) add('event', e.message, { eventId: e.id }, e.ts);
+      return send(res, 200, { items: [...groups.values()].sort((a, b) => b.count - a.count) });
+    }
+    if (sub === 'cancel' && method === 'POST') return send(res, 200, { cancelled: engine.cancel(run.id) });
+  }
+
+  // ───────── busca global ─────────
+  if (method === 'GET' && path === '/api/search') {
+    const text = (q.get('q') ?? '').trim();
+    if (text.length < 2) throw new HttpFail(400, 'Digite ao menos 2 caracteres');
+    const common = { automationId: q.get('automation') ?? undefined, since: optNum('since'), limit: num('limit', 100, 1, 500) };
+    const withRun = <T extends { runId: string }>(rows: T[]) => rows.map((r) => { const run = runs.get(r.runId); return { ...r, runStatus: run?.status ?? null, scope: run?.scope ?? null, runAt: run?.createdAt ?? null }; });
+    if (q.get('in') === 'items') return send(res, 200, { items: withRun(runs.searchItems(text, common)) });
+    return send(res, 200, { items: withRun(runs.searchEvents(text, { ...common, level: (q.get('level') ?? undefined) as EventLevel | undefined })) });
+  }
+
+  // ───────── entrada (webhooks recebidos) ─────────
+  if (method === 'GET' && path === '/api/inbox') {
+    const f = { instanceId: q.get('instance') ?? undefined, status: (q.get('status') ?? undefined) as 'pending' | undefined };
+    const limit = num('limit', 50, 1, 200);
+    const items = inbox.list({ ...f, limit, offset: num('offset', 0) }).map((r) => {
+      const raw = JSON.stringify(r.payload ?? null);
+      return { ...r, payload: undefined, payloadPreview: raw.length > 300 ? raw.slice(0, 300) + '…' : raw, instanceName: nameOfInstance(r.instanceId) };
+    });
+    return send(res, 200, { items, total: inbox.count(f), limit });
+  }
+  const ibm = /^\/api\/inbox\/(\d+)$/.exec(path);
+  if (ibm && method === 'GET') {
+    const row = inbox.get(Number(ibm[1]));
+    if (!row) throw new HttpFail(404, 'Entrada não encontrada');
+    return send(res, 200, { ...row, instanceName: nameOfInstance(row.instanceId) });
+  }
+
+  throw new HttpFail(404, 'Rota da API não encontrada');
+}
+
+function cleanSecrets(v: unknown): Record<string, string> {
+  if (v === undefined || v === null) return {};
+  const o = obj(v, 'secrets');
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(o)) {
+    if (!/^[a-zA-Z0-9_.-]{1,40}$/.test(k)) throw new HttpFail(400, `Nome de segredo inválido: "${k}"`);
+    if (typeof val !== 'string') throw new HttpFail(400, `Segredo "${k}" precisa ser texto`);
+    if (val.trim() !== '') out[k] = val.trim(); // vazio = "não alterar"
+  }
+  return out;
+}

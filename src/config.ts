@@ -9,6 +9,8 @@ export const config = {
   /** Chave mestra que criptografa as Conexões (credenciais). Gere com: openssl rand -hex 32 */
   appSecretKey: process.env.APP_SECRET_KEY ?? '',
   retentionDays: num(process.env.RETENTION_DAYS, 30),
+  /** Fuso usado para agrupar por dia na interface. */
+  appTimezone: process.env.APP_TIMEZONE ?? 'America/Sao_Paulo',
   maxConcurrentRuns: num(process.env.MAX_CONCURRENT_RUNS, 8),
   port: num(process.env.PORT, 3000),
   webhookSecret: process.env.WEBHOOK_SECRET ?? '',

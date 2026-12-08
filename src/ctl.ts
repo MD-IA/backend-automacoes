@@ -29,6 +29,11 @@ Instâncias (uma automação ligada a uma clínica/escopo)
   instance:list [--automation=AUTOMACAO]
   instance:rm --id=ID
 
+Usuários da interface web
+  user:add --username=NOME                         cria um usuário (a senha é pedida sem aparecer; mínimo 10 caracteres)
+  user:passwd --username=NOME                      troca a senha (derruba as sessões abertas)
+  user:list     user:disable --username=NOME     user:enable --username=NOME     user:rm --username=NOME
+
 Execuções e logs
   run --instance=ID [--input='{...}']              executa agora (em primeiro plano) e mostra o resultado
   run --automation=AUTOMACAO --input='{...}'       execução avulsa
@@ -37,7 +42,8 @@ Execuções e logs
   logs:search "texto" [--items] [--level=error] [--automation=A]    busca nos últimos 30 dias (nome, telefone, erro…)
   purge                                            apaga agora o que passou da retenção
 
-Segredos: o valor é pedido no terminal sem aparecer na tela (use -it), ou lido da variável CTL_SECRET_<NOME>, ex.: CTL_SECRET_TOKEN.
+Segredos: o valor é pedido no terminal sem aparecer na tela (use -it), ou lido da variável CTL_SECRET_<NOME>, ex.: CTL_SECRET_TOKEN
+(senhas de usuário: CTL_PASSWORD).
 `;
 
 const positional: string[] = [];
@@ -70,8 +76,8 @@ const parseConnect = (s: string | undefined): Record<string, string> | undefined
 const when = (ms: number | null | undefined) => (ms ? new Date(ms).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : '—');
 const dur = (r: RunRow) => (r.startedAt && r.finishedAt ? `${((r.finishedAt - r.startedAt) / 1000).toFixed(1)}s` : '—');
 
-async function askSecret(name: string): Promise<string> {
-  const env = process.env[`CTL_SECRET_${name.toUpperCase().replace(/\W/g, '_')}`];
+async function askSecret(name: string, envName?: string): Promise<string> {
+  const env = process.env[envName ?? `CTL_SECRET_${name.toUpperCase().replace(/\W/g, '_')}`];
   if (env) return env;
   if (!process.stdin.isTTY) return fail(`Sem terminal interativo: use "docker compose exec -it" ou defina CTL_SECRET_${name.toUpperCase()}`);
   const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
@@ -179,6 +185,38 @@ async function dispatch(p: Platform) {
     case 'instance:rm':
       instances.delete(need('id'));
       return console.log('Instância removida (o histórico de execuções permanece até a retenção).');
+
+    case 'user:add': {
+      const username = need('username');
+      const pw = await askSecret('senha', 'CTL_PASSWORD');
+      const again = process.env.CTL_PASSWORD ? pw : await askSecret('senha (de novo)', 'CTL_PASSWORD');
+      if (pw !== again) fail('As senhas não conferem');
+      const u = await p.auth.createUser(username, pw).catch((e: unknown) => fail(e instanceof Error ? e.message.replace(/UNIQUE.*/, 'Esse usuário já existe') : String(e)));
+      return console.log(`Usuário "${u.username}" criado. Entre pela interface web com ele.`);
+    }
+    case 'user:passwd': {
+      const u = p.auth.byName(need('username')) ?? fail('Usuário não existe');
+      const pw = await askSecret('nova senha', 'CTL_PASSWORD');
+      const again = process.env.CTL_PASSWORD ? pw : await askSecret('nova senha (de novo)', 'CTL_PASSWORD');
+      if (pw !== again) fail('As senhas não conferem');
+      await p.auth.setPassword(u.id, pw).catch((e: unknown) => fail(e instanceof Error ? e.message : String(e)));
+      return console.log('Senha trocada. As sessões abertas desse usuário foram encerradas.');
+    }
+    case 'user:list':
+      for (const u of p.auth.list()) console.log(`${u.disabled ? '○' : '●'} ${u.username.padEnd(24)} criado: ${when(u.createdAt)}   último acesso: ${when(u.lastLoginAt)}${u.disabled ? '   (desativado)' : ''}`);
+      if (!p.auth.list().length) console.log('Nenhum usuário. Crie o primeiro: user:add --username=seu-usuario');
+      return;
+    case 'user:disable':
+    case 'user:enable': {
+      const u = p.auth.byName(need('username')) ?? fail('Usuário não existe');
+      p.auth.setDisabled(u.id, command === 'user:disable');
+      return console.log(command === 'user:disable' ? 'Usuário desativado (sessões encerradas).' : 'Usuário reativado.');
+    }
+    case 'user:rm': {
+      const u = p.auth.byName(need('username')) ?? fail('Usuário não existe');
+      p.auth.delete(u.id);
+      return console.log('Usuário removido.');
+    }
 
     case 'run': {
       const instanceId = opts.instance;

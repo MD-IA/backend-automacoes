@@ -53,6 +53,10 @@ export class ConnectionsStore {
     private readonly key: Buffer | null,
   ) {}
 
+  get hasKey(): boolean {
+    return this.key !== null;
+  }
+
   private requireKey(): Buffer {
     if (!this.key) throw new Error('APP_SECRET_KEY não configurada: ela é necessária para guardar e ler Conexões (credenciais).');
     return this.key;
@@ -401,7 +405,7 @@ export class RunsStore {
     return r ? toRun(r) : undefined;
   }
 
-  list(f: RunFilter = {}): RunRow[] {
+  private where(f: RunFilter): { sql: string; params: unknown[] } {
     const where: string[] = [];
     const p: unknown[] = [];
     if (f.automationId) (where.push('automation_id = ?'), p.push(f.automationId));
@@ -416,8 +420,40 @@ export class RunsStore {
     if (f.since !== undefined) (where.push('created_at >= ?'), p.push(f.since));
     if (f.until !== undefined) (where.push('created_at <= ?'), p.push(f.until));
     if (f.hideIgnored) where.push("status <> 'ignored'");
-    const sql = `SELECT * FROM runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`;
-    return this.db.all<RunDbRow>(sql, ...p, Math.min(f.limit ?? 50, 500), f.offset ?? 0).map(toRun);
+    return { sql: where.length ? 'WHERE ' + where.join(' AND ') : '', params: p };
+  }
+
+  list(f: RunFilter = {}): RunRow[] {
+    const { sql: w, params } = this.where(f);
+    return this.db.all<RunDbRow>(`SELECT * FROM runs ${w} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, ...params, Math.min(f.limit ?? 50, 500), f.offset ?? 0).map(toRun);
+  }
+
+  count(f: RunFilter = {}): number {
+    const { sql: w, params } = this.where(f);
+    return this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM runs ${w}`, ...params)?.n ?? 0;
+  }
+
+  /** Quantas execuções por status desde `since` (opcionalmente de uma automação). */
+  statusCounts(since: number, automationId?: string): Record<string, number> {
+    const rows = automationId
+      ? this.db.all<{ status: string; n: number }>('SELECT status, COUNT(*) n FROM runs WHERE created_at >= ? AND automation_id = ? GROUP BY status', since, automationId)
+      : this.db.all<{ status: string; n: number }>('SELECT status, COUNT(*) n FROM runs WHERE created_at >= ? GROUP BY status', since);
+    return Object.fromEntries(rows.map((r) => [r.status, r.n]));
+  }
+
+  /** Execuções por dia e status (dia no fuso dado por `tzOffsetSec`). */
+  dailyCounts(since: number, tzOffsetSec: number): Array<{ day: string; status: string; n: number }> {
+    return this.db.all(
+      "SELECT strftime('%Y-%m-%d', created_at / 1000 + ?, 'unixepoch') AS day, status, COUNT(*) AS n FROM runs WHERE created_at >= ? GROUP BY day, status ORDER BY day",
+      tzOffsetSec, since,
+    );
+  }
+
+  /** Última execução "de verdade" (ignora as ignoradas) de uma automação ou instância. */
+  lastRun(f: { automationId?: string; instanceId?: string }): RunRow | undefined {
+    const { sql: w, params } = this.where({ ...f, hideIgnored: true });
+    const r = this.db.get<RunDbRow>(`SELECT * FROM runs ${w} ORDER BY created_at DESC LIMIT 1`, ...params);
+    return r ? toRun(r) : undefined;
   }
 
   addEvent(e: { runId: string; level: EventLevel; kind: EventKind; step?: string | null; message: string; data?: unknown; ts?: number }): number {
@@ -429,23 +465,39 @@ export class RunsStore {
     return this.db.run('INSERT INTO run_events (run_id, ts, level, kind, step, message, data) VALUES (?,?,?,?,?,?,?)', e.runId, e.ts ?? Date.now(), e.level, e.kind, e.step ?? null, e.message, data).lastInsertRowid;
   }
 
-  events(runId: string, o: { afterId?: number; limit?: number; level?: EventLevel; kind?: EventKind } = {}): EventRow[] {
-    const where = ['run_id = ?', 'id > ?'];
+  events(runId: string, o: { afterId?: number; limit?: number; level?: EventLevel; kind?: EventKind; q?: string } = {}): EventRow[] {
+    const where = ['e.run_id = ?', 'e.id > ?'];
     const p: unknown[] = [runId, o.afterId ?? 0];
-    if (o.level) (where.push('level = ?'), p.push(o.level));
-    if (o.kind) (where.push('kind = ?'), p.push(o.kind));
-    return this.db.all<EventDbRow>(`SELECT * FROM run_events WHERE ${where.join(' AND ')} ORDER BY id LIMIT ?`, ...p, Math.min(o.limit ?? 1000, 5000)).map(toEvent);
+    if (o.level) (where.push('e.level = ?'), p.push(o.level));
+    if (o.kind) (where.push('e.kind = ?'), p.push(o.kind));
+    const fts = o.q ? ftsQuery(o.q) : null;
+    if (o.q && !fts) return [];
+    if (fts) (where.push('e.id IN (SELECT rowid FROM events_fts WHERE events_fts MATCH ?)'), p.push(fts));
+    return this.db.all<EventDbRow>(`SELECT e.* FROM run_events e WHERE ${where.join(' AND ')} ORDER BY e.id LIMIT ?`, ...p, Math.min(o.limit ?? 1000, 5000)).map(toEvent);
+  }
+
+  eventCounts(runId: string): Record<string, number> {
+    const rows = this.db.all<{ level: string; n: number }>('SELECT level, COUNT(*) n FROM run_events WHERE run_id = ? GROUP BY level', runId);
+    return Object.fromEntries(rows.map((r) => [r.level, r.n]));
   }
 
   addItem(i: { runId: string; key: string; status: ItemStatus; label?: string; detail?: string; error?: string; ts?: number }): void {
     this.db.run('INSERT INTO run_items (run_id, ts, item_key, status, label, detail, error) VALUES (?,?,?,?,?,?,?)', i.runId, i.ts ?? Date.now(), i.key, i.status, i.label, i.detail, i.error);
   }
 
-  items(runId: string, o: { status?: ItemStatus; afterId?: number; limit?: number } = {}): ItemRow[] {
-    const where = ['run_id = ?', 'id > ?'];
+  items(runId: string, o: { status?: ItemStatus; afterId?: number; limit?: number; q?: string } = {}): ItemRow[] {
+    const where = ['i.run_id = ?', 'i.id > ?'];
     const p: unknown[] = [runId, o.afterId ?? 0];
-    if (o.status) (where.push('status = ?'), p.push(o.status));
-    return this.db.all<ItemDbRow>(`SELECT * FROM run_items WHERE ${where.join(' AND ')} ORDER BY id LIMIT ?`, ...p, Math.min(o.limit ?? 1000, 5000)).map(toItem);
+    if (o.status) (where.push('i.status = ?'), p.push(o.status));
+    const fts = o.q ? ftsQuery(o.q) : null;
+    if (o.q && !fts) return [];
+    if (fts) (where.push('i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)'), p.push(fts));
+    return this.db.all<ItemDbRow>(`SELECT i.* FROM run_items i WHERE ${where.join(' AND ')} ORDER BY i.id LIMIT ?`, ...p, Math.min(o.limit ?? 1000, 20000)).map(toItem);
+  }
+
+  /** Erros do tipo "falhou" de uma execução, agrupados (o texto do erro é a chave). */
+  failedItemErrors(runId: string): Array<{ error: string; n: number }> {
+    return this.db.all("SELECT COALESCE(error, '(sem mensagem)') AS error, COUNT(*) AS n FROM run_items WHERE run_id = ? AND status = 'failed' GROUP BY error ORDER BY n DESC LIMIT 500", runId);
   }
 
   /** Busca de texto nos logs (todas as automações, últimos 30 dias). */
@@ -608,6 +660,19 @@ export class InboxStore {
     return this.db
       .all<InboxDbRow>(`SELECT * FROM inbox ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ? OFFSET ?`, ...p, Math.min(f.limit ?? 50, 500), f.offset ?? 0)
       .map(toInbox);
+  }
+
+  counts(since: number): Record<string, number> {
+    const rows = this.db.all<{ status: string; n: number }>('SELECT status, COUNT(*) n FROM inbox WHERE received_at >= ? GROUP BY status', since);
+    return Object.fromEntries(rows.map((r) => [r.status, r.n]));
+  }
+
+  count(f: { instanceId?: string; status?: InboxStatus } = {}): number {
+    const where: string[] = [];
+    const p: unknown[] = [];
+    if (f.instanceId) (where.push('instance_id = ?'), p.push(f.instanceId));
+    if (f.status) (where.push('status = ?'), p.push(f.status));
+    return this.db.get<{ n: number }>(`SELECT COUNT(*) n FROM inbox ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`, ...p)?.n ?? 0;
   }
 
   purge(cutoff: number): number {
