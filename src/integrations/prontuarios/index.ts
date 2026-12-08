@@ -1,5 +1,5 @@
-import { config } from '../config.js';
-import type { Adapter, ProntuarioId } from '../types.js';
+import { config } from '../../config.js';
+import type { Adapter, ProntuarioId } from '../../types.js';
 import { all4clinicAdapter } from './all4clinic.js';
 import { amplimedAdapter } from './amplimed.js';
 import { asasaudeAdapter } from './asasaude.js';

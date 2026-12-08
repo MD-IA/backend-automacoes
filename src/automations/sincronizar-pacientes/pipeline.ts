@@ -1,7 +1,7 @@
-import { buildContactPayload, type InfiniteCrmClient } from './crm.js';
-import { HttpError } from './http.js';
-import { maskContact } from './util/mask.js';
-import type { Adapter, Contact, HttpClient, Logger, SkipReason, SyncReport } from './types.js';
+import { buildContactPayload, type InfiniteCrmClient } from '../../integrations/infinitecrm.js';
+import { HttpError } from '../../http.js';
+import { maskContact } from '../../util/mask.js';
+import type { Adapter, Contact, HttpClient, Logger, SkipReason, SyncReport } from '../../types.js';
 
 export interface SyncOptions {
   adapter: Adapter;

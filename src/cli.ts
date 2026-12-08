@@ -1,9 +1,9 @@
-import { getAdapter, isProntuarioId, PRONTUARIO_IDS } from './adapters/index.js';
+import { getAdapter, isProntuarioId, PRONTUARIO_IDS } from './integrations/prontuarios/index.js';
 import { config } from './config.js';
-import { InfiniteCrmClient } from './crm.js';
+import { InfiniteCrmClient } from './integrations/infinitecrm.js';
 import { RetryingHttpClient } from './http.js';
 import { createLogger } from './logger.js';
-import { runSync } from './sync.js';
+import { runSync } from './automations/sincronizar-pacientes/pipeline.js';
 import type { SyncReport } from './types.js';
 
 /**

@@ -18,9 +18,28 @@ export interface RetryOptions {
   maxMs: number;
 }
 
+/** Resultado de CADA tentativa, para a plataforma registrar nos logs da execução. */
+export interface AttemptInfo {
+  method: string;
+  /** URL completa, com query (a plataforma censura parâmetros sensíveis). */
+  url: string;
+  attempt: number;
+  ms: number;
+  ok: boolean;
+  status?: number;
+  bytes?: number;
+  error?: string;
+  /** Início do corpo da resposta, só quando deu erro. */
+  bodySnippet?: string;
+  /** Início do corpo enviado, só quando deu erro. */
+  body?: string;
+  willRetry: boolean;
+}
+
 interface Deps {
   fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
+  onAttempt?: (a: AttemptInfo) => void;
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -33,6 +52,7 @@ const isRetryableStatus = (s: number) => s === 408 || s === 425 || s === 429 || 
 export class RetryingHttpClient implements HttpClient {
   private readonly fetchFn: typeof fetch;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly onAttempt?: (a: AttemptInfo) => void;
 
   constructor(
     private readonly retry: RetryOptions,
@@ -40,17 +60,30 @@ export class RetryingHttpClient implements HttpClient {
   ) {
     this.fetchFn = deps.fetch ?? fetch;
     this.sleep = deps.sleep ?? defaultSleep;
+    this.onAttempt = deps.onAttempt;
+  }
+
+  private report(a: AttemptInfo): void {
+    try {
+      this.onAttempt?.(a);
+    } catch {
+      /* observar nunca pode quebrar a requisição */
+    }
   }
 
   async request(req: HttpRequest): Promise<HttpResponse> {
     const url = buildUrl(req.url, req.query);
+    const method = req.method ?? 'GET';
+    const bodyText = req.body !== undefined ? JSON.stringify(req.body).slice(0, 2000) : undefined;
     let attempt = 0;
     for (;;) {
       req.signal?.throwIfAborted();
+      attempt++;
+      const t0 = Date.now();
       let waitHint: number | undefined;
       try {
         const res = await this.fetchFn(url, {
-          method: req.method ?? 'GET',
+          method,
           headers: {
             accept: 'application/json',
             ...(req.body !== undefined ? { 'content-type': 'application/json' } : {}),
@@ -60,19 +93,23 @@ export class RetryingHttpClient implements HttpClient {
           signal: combineSignals(req.signal, req.timeoutMs ?? 60_000),
         });
         const text = await res.text();
-        if (res.ok) return { status: res.status, json: text ? safeJson(text) : null };
+        const ms = Date.now() - t0;
+        if (res.ok) {
+          this.report({ method, url, attempt, ms, ok: true, status: res.status, bytes: text.length, willRetry: false });
+          return { status: res.status, json: text ? safeJson(text) : null };
+        }
         const err = new HttpError(res.status, text.slice(0, 300), stripQuery(url));
-        if (!isRetryableStatus(res.status) || attempt >= this.retry.maxRetries) throw err;
+        const willRetry = isRetryableStatus(res.status) && attempt <= this.retry.maxRetries;
+        this.report({ method, url, attempt, ms, ok: false, status: res.status, bytes: text.length, bodySnippet: text.slice(0, 1000), body: bodyText, willRetry });
+        if (!willRetry) throw err;
         waitHint = parseRetryAfter(res.headers.get('retry-after'));
       } catch (e) {
-        if (e instanceof HttpError) {
-          if (!isRetryableStatus(e.status) || attempt >= this.retry.maxRetries) throw e;
-        } else if (req.signal?.aborted || attempt >= this.retry.maxRetries) {
-          throw e; // cancelado pelo chamador, ou sem tentativas sobrando
-        }
+        if (e instanceof HttpError) throw e;
+        const willRetry = !req.signal?.aborted && attempt <= this.retry.maxRetries;
+        this.report({ method, url, attempt, ms: Date.now() - t0, ok: false, error: e instanceof Error ? e.message : String(e), body: bodyText, willRetry });
+        if (!willRetry) throw e; // cancelado pelo chamador, ou sem tentativas sobrando
         // erro de rede/timeout -> cai no backoff abaixo
       }
-      attempt++;
       const backoff = Math.min(this.retry.baseMs * 2 ** (attempt - 1), this.retry.maxMs);
       await this.sleep(Math.min(waitHint ?? backoff, this.retry.maxMs));
     }
@@ -86,7 +123,7 @@ function buildUrl(url: string, query?: Record<string, string | number>): string 
   return u.toString();
 }
 
-/** Nunca coloque segredo na query string, mas por garantia o erro não carrega a query. */
+/** O erro não carrega a query string (pode ter dado sensível). */
 const stripQuery = (url: string) => url.split('?')[0] ?? url;
 
 function safeJson(text: string): unknown {

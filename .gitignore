@@ -6,3 +6,9 @@ dist/
 # Exports do n8n contêm tokens e dados reais de pacientes (LGPD) — nunca versionar
 *.n8n.json
 n8n-exports/
+
+# banco local da plataforma
+data/
+*.db
+*.db-wal
+*.db-shm

@@ -1,4 +1,4 @@
-import type { Contact, CrmOptions, HttpClient } from './types.js';
+import type { Contact, CrmOptions, HttpClient } from '../types.js';
 
 export interface CrmClientOptions {
   baseUrl: string;

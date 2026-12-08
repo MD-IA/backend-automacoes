@@ -4,6 +4,12 @@ const num = (v: string | undefined, d: number) => {
 };
 
 export const config = {
+  /** Pasta do banco SQLite (volume Docker em /data). */
+  dataDir: process.env.DATA_DIR ?? './data',
+  /** Chave mestra que criptografa as Conexões (credenciais). Gere com: openssl rand -hex 32 */
+  appSecretKey: process.env.APP_SECRET_KEY ?? '',
+  retentionDays: num(process.env.RETENTION_DAYS, 30),
+  maxConcurrentRuns: num(process.env.MAX_CONCURRENT_RUNS, 8),
   port: num(process.env.PORT, 3000),
   webhookSecret: process.env.WEBHOOK_SECRET ?? '',
   crmBaseUrl: process.env.CRM_BASE_URL ?? 'https://api.crm.infinitegear.app',

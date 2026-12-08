@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { feegowAdapter } from '../src/adapters/feegow.js';
-import { amplimedAdapter } from '../src/adapters/amplimed.js';
-import { InfiniteCrmClient } from '../src/crm.js';
+import { feegowAdapter } from '../src/integrations/prontuarios/feegow.js';
+import { amplimedAdapter } from '../src/integrations/prontuarios/amplimed.js';
+import { InfiniteCrmClient } from '../src/integrations/infinitecrm.js';
 import { HttpError } from '../src/http.js';
 import { silentLogger } from '../src/logger.js';
-import { runSync } from '../src/sync.js';
+import { runSync } from '../src/automations/sincronizar-pacientes/pipeline.js';
 import { FakeHttp, feegowPatients, ok } from './helpers.js';
 
 function setup(opts: { prontuario: FakeHttp; crmHandler?: ConstructorParameters<typeof FakeHttp>[0] }) {
@@ -174,7 +174,7 @@ test('formato inesperado: nenhum válido gera aviso com os NOMES dos campos (sem
 });
 
 test('amostra no All4Clinic usa per_page reduzido; no Amplimed para na 1ª janela que completar a amostra', async () => {
-  const { all4clinicAdapter } = await import('../src/adapters/all4clinic.js');
+  const { all4clinicAdapter } = await import('../src/integrations/prontuarios/all4clinic.js');
   const a4c = new FakeHttp(() => ok({ data: Array.from({ length: 10 }, (_, i) => ({ id: `u${i}`, full_name: 'X Y', phone: '11999999999' })) }));
   const s1 = setup({ prontuario: a4c });
   await runSync({ ...s1.base, adapter: all4clinicAdapter('https://a4c.test'), sample: 4, dryRun: true });

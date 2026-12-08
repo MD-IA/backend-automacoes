@@ -1,6 +1,6 @@
-import { stableId } from '../util/ids.js';
-import { digitsOnly, plusDays, str, todayIn, validCpf } from '../util/normalize.js';
-import type { Adapter, FetchContext, NormalizeResult, RawBatch } from '../types.js';
+import { stableId } from '../../util/ids.js';
+import { digitsOnly, plusDays, str, todayIn, validCpf } from '../../util/normalize.js';
+import type { Adapter, FetchContext, NormalizeResult, RawBatch } from '../../types.js';
 
 /**
  * AsaSaúde — API de AGENDAMENTO (não existe rota "listar todos os pacientes").

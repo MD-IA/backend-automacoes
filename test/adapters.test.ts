@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { all4clinicAdapter } from '../src/adapters/all4clinic.js';
-import { AMPLIMED_WINDOWS, amplimedAdapter } from '../src/adapters/amplimed.js';
-import { FEEGOW_PAGE_SIZE, feegowAdapter } from '../src/adapters/feegow.js';
+import { all4clinicAdapter } from '../src/integrations/prontuarios/all4clinic.js';
+import { AMPLIMED_WINDOWS, amplimedAdapter } from '../src/integrations/prontuarios/amplimed.js';
+import { FEEGOW_PAGE_SIZE, feegowAdapter } from '../src/integrations/prontuarios/feegow.js';
 import { collect, ctx, FakeHttp, feegowPatients, ok } from './helpers.js';
 
 // ---------- Feegow ----------
@@ -152,8 +152,8 @@ test('All4Clinic: normalização (telefone cai para whatsapp, gênero, data)', (
 });
 
 // ---------- AsaSaúde ----------
-import { ASASAUDE_WINDOW_DAYS, asasaudeAdapter } from '../src/adapters/asasaude.js';
-import { isProntuarioId, LEGACY_WEBHOOK_PATHS } from '../src/adapters/index.js';
+import { ASASAUDE_WINDOW_DAYS, asasaudeAdapter } from '../src/integrations/prontuarios/asasaude.js';
+import { isProntuarioId, LEGACY_WEBHOOK_PATHS } from '../src/integrations/prontuarios/index.js';
 
 test('AsaSaúde: POST com query (sem corpo), Authorization cru, janelas de 7 dias consecutivas à frente', async () => {
   const http = new FakeHttp(() => ok({ agendamentos: [] }));

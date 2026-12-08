@@ -1,5 +1,5 @@
-import { birthdayOf, digitsOnly, str, toBrDate } from '../util/normalize.js';
-import type { Adapter, Contact, FetchContext, NormalizeResult, RawBatch } from '../types.js';
+import { birthdayOf, digitsOnly, str, toBrDate } from '../../util/normalize.js';
+import type { Adapter, Contact, FetchContext, NormalizeResult, RawBatch } from '../../types.js';
 
 /**
  * All4Clinic — GET /v1/external/patients

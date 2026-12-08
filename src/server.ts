@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { isProntuarioId, LEGACY_WEBHOOK_PATHS } from './adapters/index.js';
+import { isProntuarioId, LEGACY_WEBHOOK_PATHS } from './integrations/prontuarios/index.js';
 import { JobConflictError, type JobRunner } from './jobs.js';
 import type { ProntuarioId } from './types.js';
 

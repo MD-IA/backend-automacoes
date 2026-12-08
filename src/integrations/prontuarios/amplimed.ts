@@ -1,6 +1,6 @@
-import { stableId } from '../util/ids.js';
-import { birthdayOf, digitsOnly, formatPersonName, minusDays, str, toBrDate, todayIn } from '../util/normalize.js';
-import type { Adapter, FetchContext, NormalizeResult, RawBatch } from '../types.js';
+import { stableId } from '../../util/ids.js';
+import { birthdayOf, digitsOnly, formatPersonName, minusDays, str, toBrDate, todayIn } from '../../util/normalize.js';
+import type { Adapter, FetchContext, NormalizeResult, RawBatch } from '../../types.js';
 
 /**
  * Amplimed — GET /pacientes/integration/pattient (o "pattient" é assim mesmo na API deles)

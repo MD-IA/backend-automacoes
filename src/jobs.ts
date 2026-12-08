@@ -1,10 +1,10 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { getAdapter } from './adapters/index.js';
-import { lookupCompanyName } from './company.js';
+import { getAdapter } from './integrations/prontuarios/index.js';
+import { lookupCompanyName } from './integrations/painel-supabase.js';
 import { config } from './config.js';
-import { InfiniteCrmClient } from './crm.js';
+import { InfiniteCrmClient } from './integrations/infinitecrm.js';
 import { RetryingHttpClient } from './http.js';
-import { runSync } from './sync.js';
+import { runSync } from './automations/sincronizar-pacientes/pipeline.js';
 import type { HttpClient, Logger, ProntuarioId, SyncReport } from './types.js';
 
 export interface JobRequest {
